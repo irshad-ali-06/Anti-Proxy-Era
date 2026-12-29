@@ -5,20 +5,24 @@ import React, {
   useCallback,
   useContext,
   useEffect,
+  useMemo,
   useState,
 } from "react";
+import { usePathname } from "next/navigation";
+import { createClient } from "@/lib/supabase/client";
+import { getDefaultPortalUser } from "@/lib/portal-user";
 import {
-  ACTIVE_STUDENT_ID,
+  AttendanceRow,
   AttendanceStatus,
+  ClassType,
   generateJoinCode,
-  INITIAL_SUBJECTS,
   Role,
-  Student,
-  StudentEnrollment,
-  STUDENTS,
-  Subject,
-  SubjectType,
-} from "@/data/demo";
+  SessionMode,
+  SessionRow,
+  SubjectRow,
+  SubjectWithData,
+  UserProfile,
+} from "@/lib/types";
 
 interface ToastItem {
   id: number;
@@ -27,45 +31,53 @@ interface ToastItem {
   actionHref?: string;
 }
 
-interface EnrollmentResult {
+interface ActionResult<T = unknown> {
   ok: boolean;
   error?: string;
   info?: string;
-  subject?: Subject;
-  student?: Student;
+  data?: T;
 }
 
 interface LedgerContextValue {
-  subjects: Subject[];
-  students: Student[];
+  profile: UserProfile | null;
   role: Role | null;
-  setRole: (role: Role | null) => void;
+  subjects: SubjectWithData[];
+  loadingAuth: boolean;
+  loadingData: boolean;
+  refreshData: () => Promise<void>;
+  refreshProfile: () => Promise<UserProfile | null>;
   addSubject: (input: {
     code: string;
-    title: string;
-    type: SubjectType;
-    semester: string;
-    schedule: string;
-  }) => Subject;
+    name: string;
+    classType: ClassType;
+  }) => Promise<ActionResult<SubjectRow>>;
   addStudentToSubject: (
     subjectId: string,
     input: { name: string; rollNo: string; email: string }
-  ) => EnrollmentResult;
-  joinClassByCode: (joinCode: string, studentId?: string) => EnrollmentResult;
-  recordSession: (
-    subjectId: string,
-    date: string,
-    label: string,
-    statuses: Record<string, AttendanceStatus>
-  ) => void;
-  updateSessionStatus: (
-    subjectId: string,
-    sessionId: string,
-    studentId: string,
-    status: AttendanceStatus
-  ) => void;
-  enrollment: StudentEnrollment;
-  saveEnrollment: (enrollment: StudentEnrollment) => void;
+  ) => Promise<ActionResult<UserProfile>>;
+  joinClassByCode: (joinCode: string) => Promise<ActionResult<SubjectRow>>;
+  saveAttendanceSession: (input: {
+    subjectId: string;
+    sessionDate: string;
+    mode: SessionMode;
+    entries: Array<{
+      studentId: string;
+      status: AttendanceStatus;
+      confidenceScore: number | null;
+      overrideNote?: string | null;
+    }>;
+  }) => Promise<ActionResult<SessionRow>>;
+  updateAttendanceStatus: (input: {
+    sessionId: string;
+    studentId: string;
+    status: AttendanceStatus;
+    overrideNote?: string | null;
+  }) => Promise<ActionResult>;
+  saveFaceEnrollment: (input: {
+    photoCount: number;
+    voiceBackup: boolean;
+  }) => Promise<ActionResult>;
+  signOut: () => Promise<void>;
   toast: ToastItem | null;
   showToast: (
     message: string,
@@ -76,78 +88,30 @@ interface LedgerContextValue {
 
 const LedgerContext = createContext<LedgerContextValue | null>(null);
 
-const STORAGE_KEY = "anti-proxy-era-v2";
-
 export function LedgerProvider({ children }: { children: React.ReactNode }) {
-  const [subjects, setSubjects] = useState<Subject[]>(INITIAL_SUBJECTS);
-  const [students, setStudents] = useState<Student[]>(STUDENTS);
-  const [role, setRole] = useState<Role | null>(null);
-  const [enrollment, setEnrollment] = useState<StudentEnrollment>({
-    photos: [],
-    voiceEnabled: true,
-    savedAt: null,
-  });
+  const pathname = usePathname();
+  const supabase = useMemo(() => createClient(), []);
+  const [profile, setProfile] = useState<UserProfile | null>(null);
+  const [subjects, setSubjects] = useState<SubjectWithData[]>([]);
+  const [loadingAuth, setLoadingAuth] = useState(true);
+  const [loadingData, setLoadingData] = useState(false);
   const [toast, setToast] = useState<ToastItem | null>(null);
-  const [hydrated, setHydrated] = useState(false);
 
-  useEffect(() => {
-    try {
-      const raw = window.localStorage.getItem(STORAGE_KEY);
-      if (raw) {
-        const parsed = JSON.parse(raw) as {
-          subjects?: Subject[];
-          students?: Student[];
-          role?: Role | null;
-          enrollment?: StudentEnrollment;
-        };
-        if (
-          Array.isArray(parsed.subjects) &&
-          parsed.subjects.length > 0 &&
-          parsed.subjects.every(
-            (s) =>
-              typeof s.joinCode === "string" &&
-              Array.isArray(s.enrolledStudentIds)
-          )
-        ) {
-          setSubjects(parsed.subjects);
-        }
-        if (Array.isArray(parsed.students) && parsed.students.length > 0) {
-          setStudents(parsed.students);
-        }
-        if (parsed.role === "teacher" || parsed.role === "student") {
-          setRole(parsed.role);
-        }
-        if (parsed.enrollment && Array.isArray(parsed.enrollment.photos)) {
-          setEnrollment(parsed.enrollment);
-        }
-      }
-    } catch {
-      // Ignore corrupt local state
-    } finally {
-      setHydrated(true);
-    }
-  }, []);
-
-  useEffect(() => {
-    if (!hydrated) return;
-    try {
-      window.localStorage.setItem(
-        STORAGE_KEY,
-        JSON.stringify({ subjects, students, role, enrollment })
-      );
-    } catch {
-      // Ignore storage quota errors
-    }
-  }, [subjects, students, role, enrollment, hydrated]);
+  // Derive active portal role from route in temporary login-free mode
+  // TODO: restore supabase.auth.getUser() when re-enabling login
+  const activeRouteRole: Role | null = pathname.startsWith("/teacher")
+    ? "teacher"
+    : pathname.startsWith("/student")
+    ? "student"
+    : null;
 
   const showToast = useCallback(
     (
       message: string,
       options?: { actionLabel?: string; actionHref?: string }
     ) => {
-      const id = Date.now();
       setToast({
-        id,
+        id: Date.now(),
         message,
         actionLabel: options?.actionLabel,
         actionHref: options?.actionHref,
@@ -164,225 +128,565 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
     return () => window.clearTimeout(timer);
   }, [toast]);
 
+  const loadDataForProfile = useCallback(
+    async (activeProfile: UserProfile | null) => {
+      if (!activeProfile) {
+        setSubjects([]);
+        return;
+      }
+
+      setLoadingData(true);
+      try {
+        if (activeProfile.role === "teacher") {
+          const { data: subjectRows, error: subErr } = await supabase
+            .from("subjects")
+            .select("*")
+            .eq("teacher_id", activeProfile.id)
+            .order("created_at", { ascending: true });
+
+          if (subErr || !subjectRows || subjectRows.length === 0) {
+            setSubjects([]);
+            return;
+          }
+
+          const subjectIds = subjectRows.map((s) => s.id);
+
+          const [enrollRes, sessionRes] = await Promise.all([
+            supabase
+              .from("enrollments")
+              .select("*")
+              .in("subject_id", subjectIds),
+            supabase
+              .from("sessions")
+              .select("*")
+              .in("subject_id", subjectIds)
+              .order("session_date", { ascending: false })
+              .order("created_at", { ascending: false }),
+          ]);
+
+          const enrollments = enrollRes.data ?? [];
+          const sessions = (sessionRes.data ?? []) as SessionRow[];
+
+          const studentIds = Array.from(
+            new Set(enrollments.map((e) => e.student_id))
+          );
+          const sessionIds = sessions.map((s) => s.id);
+
+          const [studentsRes, attendanceRes] = await Promise.all([
+            studentIds.length > 0
+              ? supabase
+                  .from("users")
+                  .select("*")
+                  .in("id", studentIds)
+                  .order("roll_no", { ascending: true })
+                  .order("name", { ascending: true })
+              : Promise.resolve({ data: [] as UserProfile[] }),
+            sessionIds.length > 0
+              ? supabase
+                  .from("attendance")
+                  .select("*")
+                  .in("session_id", sessionIds)
+              : Promise.resolve({ data: [] as AttendanceRow[] }),
+          ]);
+
+          const studentById = new Map<string, UserProfile>();
+          for (const st of (studentsRes.data ?? []) as UserProfile[]) {
+            studentById.set(st.id, st);
+          }
+
+          const recordsBySession = new Map<
+            string,
+            Record<string, AttendanceRow>
+          >();
+          for (const row of (attendanceRes.data ?? []) as AttendanceRow[]) {
+            let bucket = recordsBySession.get(row.session_id);
+            if (!bucket) {
+              bucket = {};
+              recordsBySession.set(row.session_id, bucket);
+            }
+            bucket[row.student_id] = row;
+          }
+
+          const composed: SubjectWithData[] = (subjectRows as SubjectRow[]).map(
+            (sub) => {
+              const enrolledStudents = enrollments
+                .filter((e) => e.subject_id === sub.id)
+                .map((e) => studentById.get(e.student_id))
+                .filter((x): x is UserProfile => Boolean(x))
+                .sort((a, b) =>
+                  (a.roll_no ?? a.name).localeCompare(b.roll_no ?? b.name)
+                );
+
+              const subSessions = sessions
+                .filter((sess) => sess.subject_id === sub.id)
+                .map((sess) => ({
+                  ...sess,
+                  records: recordsBySession.get(sess.id) ?? {},
+                }));
+
+              return {
+                ...sub,
+                enrolledStudents,
+                sessions: subSessions,
+              };
+            }
+          );
+
+          setSubjects(composed);
+        } else {
+          // Student view — strictly own enrollments, subjects, sessions, and attendance
+          const { data: enrollments } = await supabase
+            .from("enrollments")
+            .select("*")
+            .eq("student_id", activeProfile.id);
+
+          const subjectIds = (enrollments ?? []).map((e) => e.subject_id);
+          if (subjectIds.length === 0) {
+            setSubjects([]);
+            return;
+          }
+
+          const [subjectsRes, sessionsRes, attendanceRes] = await Promise.all([
+            supabase
+              .from("subjects")
+              .select("*")
+              .in("id", subjectIds)
+              .order("created_at", { ascending: true }),
+            supabase
+              .from("sessions")
+              .select("*")
+              .in("subject_id", subjectIds)
+              .order("session_date", { ascending: false })
+              .order("created_at", { ascending: false }),
+            supabase
+              .from("attendance")
+              .select("*")
+              .eq("student_id", activeProfile.id),
+          ]);
+
+          const recordsBySession = new Map<
+            string,
+            Record<string, AttendanceRow>
+          >();
+          for (const row of (attendanceRes.data ?? []) as AttendanceRow[]) {
+            recordsBySession.set(row.session_id, { [activeProfile.id]: row });
+          }
+
+          const sessions = (sessionsRes.data ?? []) as SessionRow[];
+          const composed: SubjectWithData[] = (
+            (subjectsRes.data ?? []) as SubjectRow[]
+          ).map((sub) => ({
+            ...sub,
+            enrolledStudents: [activeProfile],
+            sessions: sessions
+              .filter((sess) => sess.subject_id === sub.id)
+              .map((sess) => ({
+                ...sess,
+                records: recordsBySession.get(sess.id) ?? {},
+              })),
+          }));
+
+          setSubjects(composed);
+        }
+      } finally {
+        setLoadingData(false);
+      }
+    },
+    [supabase]
+  );
+
+  // TODO: restore supabase.auth.getUser() when re-enabling login
+  const refreshProfile = useCallback(async (): Promise<UserProfile | null> => {
+    if (!activeRouteRole) {
+      setProfile(null);
+      setSubjects([]);
+      return null;
+    }
+
+    const activeProfile = await getDefaultPortalUser(supabase, activeRouteRole);
+    setProfile(activeProfile);
+    await loadDataForProfile(activeProfile);
+    return activeProfile;
+  }, [activeRouteRole, supabase, loadDataForProfile]);
+
+  const refreshData = useCallback(async () => {
+    await loadDataForProfile(profile);
+  }, [loadDataForProfile, profile]);
+
+  useEffect(() => {
+    let active = true;
+    if (!activeRouteRole) {
+      setProfile(null);
+      setSubjects([]);
+      setLoadingAuth(false);
+      return;
+    }
+
+    // Avoid redundant refetch when navigating between /teacher and /teacher/subjects/*
+    if (profile && profile.role === activeRouteRole) {
+      setLoadingAuth(false);
+      return;
+    }
+
+    setLoadingAuth(true);
+    (async () => {
+      try {
+        const resolved = await getDefaultPortalUser(supabase, activeRouteRole);
+        if (!active) return;
+        setProfile(resolved);
+        await loadDataForProfile(resolved);
+      } finally {
+        if (active) setLoadingAuth(false);
+      }
+    })();
+
+    return () => {
+      active = false;
+    };
+  }, [activeRouteRole, profile, supabase, loadDataForProfile]);
+
   const addSubject = useCallback(
-    (input: {
+    async (input: {
       code: string;
-      title: string;
-      type: SubjectType;
-      semester: string;
-      schedule: string;
-    }): Subject => {
+      name: string;
+      classType: ClassType;
+    }): Promise<ActionResult<SubjectRow>> => {
+      const teacher =
+        profile?.role === "teacher"
+          ? profile
+          : await getDefaultPortalUser(supabase, "teacher");
+      if (!teacher) {
+        return { ok: false, error: "Could not resolve default teacher profile." };
+      }
+
       const cleanCode = input.code.trim().toUpperCase();
-      const slug = cleanCode
-        .toLowerCase()
-        .replace(/[^a-z0-9]+/g, "")
-        .slice(0, 12);
-      const id = `${slug || "subj"}-${Date.now().toString(36).slice(-4)}`;
+      const cleanName = input.name.trim();
+      if (!cleanCode || !cleanName) {
+        return { ok: false, error: "Subject code and name are required." };
+      }
+
       const joinCode = generateJoinCode(
         cleanCode,
-        subjects.map((s) => s.joinCode)
+        subjects.map((s) => s.join_code)
       );
-      const newSubj: Subject = {
-        id,
-        code: cleanCode,
-        title: input.title.trim(),
-        type: input.type,
-        semester: input.semester.trim() || "Sem V · Section A",
-        schedule: input.schedule.trim() || "Tue · Thu · 10:00",
-        joinCode,
-        enrolledStudentIds: [],
-        enrolledCount: 0,
-        sessions: [],
-      };
-      setSubjects((prev) => [...prev, newSubj]);
-      showToast(`Added ${newSubj.code} · Join code ${joinCode}`);
-      return newSubj;
+
+      const { data, error } = await supabase
+        .from("subjects")
+        .insert({
+          code: cleanCode,
+          name: cleanName,
+          class_type: input.classType,
+          join_code: joinCode,
+          teacher_id: teacher.id,
+        })
+        .select("*")
+        .single();
+
+      if (error) {
+        return { ok: false, error: error.message };
+      }
+
+      await loadDataForProfile(teacher);
+      showToast(`Added ${cleanCode} · Join code ${joinCode}`);
+      return { ok: true, data: data as SubjectRow };
     },
-    [subjects, showToast]
+    [profile, subjects, supabase, loadDataForProfile, showToast]
   );
 
   const addStudentToSubject = useCallback(
-    (
+    async (
       subjectId: string,
       input: { name: string; rollNo: string; email: string }
-    ): EnrollmentResult => {
+    ): Promise<ActionResult<UserProfile>> => {
+      const teacher =
+        profile?.role === "teacher"
+          ? profile
+          : await getDefaultPortalUser(supabase, "teacher");
+      if (!teacher) {
+        return { ok: false, error: "Could not resolve default teacher profile." };
+      }
+
       const name = input.name.trim();
       const rollNo = input.rollNo.trim().toUpperCase();
       const email = input.email.trim().toLowerCase();
 
       if (!name || !rollNo || !email) {
-        return { ok: false, error: "Please fill in name, roll number, and email." };
-      }
-
-      const subject = subjects.find((s) => s.id === subjectId);
-      if (!subject) {
-        return { ok: false, error: "Subject not found." };
-      }
-
-      let student = students.find(
-        (s) =>
-          s.rollNo.toUpperCase() === rollNo || s.email.toLowerCase() === email
-      );
-
-      if (student && subject.enrolledStudentIds.includes(student.id)) {
         return {
           ok: false,
-          info: `${student.name} (${student.rollNo}) is already enrolled in ${subject.code}.`,
+          error: "Please fill in student name, roll number, and email.",
         };
       }
+
+      const { data: existingList } = await supabase
+        .from("users")
+        .select("*")
+        .eq("role", "student")
+        .or(`email.eq.${email},roll_no.eq.${rollNo}`);
+
+      let student = (existingList?.[0] as UserProfile | undefined) ?? null;
 
       if (!student) {
-        student = {
-          id: `s-${Date.now().toString(36)}`,
-          rollNo,
-          name,
-          email,
-          baseAiConfidence: 93,
-          voiceMatchScore: 92.0,
-        };
-        setStudents((prev) => [...prev, student!]);
+        const { data: created, error: createErr } = await supabase
+          .from("users")
+          .insert({
+            auth_id: null,
+            name,
+            email,
+            roll_no: rollNo,
+            role: "student",
+          })
+          .select("*")
+          .single();
+
+        if (createErr) {
+          return { ok: false, error: createErr.message };
+        }
+        student = created as UserProfile;
       }
 
-      const studentId = student.id;
-      setSubjects((prev) =>
-        prev.map((subj) => {
-          if (subj.id !== subjectId) return subj;
-          if (subj.enrolledStudentIds.includes(studentId)) return subj;
-          const nextIds = [...subj.enrolledStudentIds, studentId];
-          return {
-            ...subj,
-            enrolledStudentIds: nextIds,
-            enrolledCount: nextIds.length,
-          };
-        })
-      );
+      const { error: enrollErr } = await supabase.from("enrollments").insert({
+        student_id: student.id,
+        subject_id: subjectId,
+      });
 
-      showToast(`Enrolled ${student.name} (${student.rollNo}) in ${subject.code}`);
-      return { ok: true, student, subject };
+      if (enrollErr) {
+        if (enrollErr.code === "23505") {
+          return {
+            ok: false,
+            info: `${student.name} (${student.roll_no ?? student.email}) is already enrolled in this subject.`,
+          };
+        }
+        return { ok: false, error: enrollErr.message };
+      }
+
+      await loadDataForProfile(teacher);
+      showToast(
+        `Enrolled ${student.name} (${student.roll_no ?? student.email})`
+      );
+      return { ok: true, data: student };
     },
-    [subjects, students, showToast]
+    [profile, supabase, loadDataForProfile, showToast]
   );
 
+  // Direct join-code query works seamlessly in login-free mode (no auth.uid() dependency)
+  // TODO: switch back to join_subject_by_code RPC when re-enabling login
   const joinClassByCode = useCallback(
-    (rawCode: string, studentId: string = ACTIVE_STUDENT_ID): EnrollmentResult => {
+    async (rawCode: string): Promise<ActionResult<SubjectRow>> => {
+      const student =
+        profile?.role === "student"
+          ? profile
+          : await getDefaultPortalUser(supabase, "student");
+      if (!student) {
+        return { ok: false, error: "Could not resolve default student profile." };
+      }
+
       const normalized = rawCode.trim().toUpperCase();
-      if (normalized.length !== 6) {
+      if (normalized.length < 4) {
         return {
           ok: false,
-          error: "Enter a valid 6-character class join code (e.g., CN305D).",
+          error: "Enter a valid 6-character class join code.",
         };
       }
 
-      const subject = subjects.find(
-        (s) => s.joinCode.toUpperCase() === normalized
-      );
-      if (!subject) {
+      const { data: subjectRow, error: subErr } = await supabase
+        .from("subjects")
+        .select("*")
+        .ilike("join_code", normalized)
+        .maybeSingle();
+
+      if (subErr) {
+        return { ok: false, error: subErr.message };
+      }
+
+      if (!subjectRow) {
         return {
           ok: false,
-          error: `No subject matches join code "${normalized}". Double-check with your teacher.`,
+          error: `No subject matches join code "${normalized}".`,
         };
       }
 
-      if (subject.enrolledStudentIds.includes(studentId)) {
-        return {
-          ok: false,
-          info: `You are already enrolled in ${subject.code} · ${subject.title}.`,
-          subject,
-        };
-      }
+      const { error: enrollErr } = await supabase.from("enrollments").insert({
+        student_id: student.id,
+        subject_id: subjectRow.id,
+      });
 
-      setSubjects((prev) =>
-        prev.map((subj) => {
-          if (subj.id !== subject.id) return subj;
-          const nextIds = [...subj.enrolledStudentIds, studentId];
+      if (enrollErr) {
+        if (enrollErr.code === "23505") {
           return {
-            ...subj,
-            enrolledStudentIds: nextIds,
-            enrolledCount: nextIds.length,
+            ok: false,
+            info: `You are already enrolled in ${subjectRow.code} · ${subjectRow.name}.`,
           };
+        }
+        return { ok: false, error: enrollErr.message };
+      }
+
+      await loadDataForProfile(student);
+      showToast(`Joined ${subjectRow.code} · ${subjectRow.name}`);
+      return { ok: true, data: subjectRow as SubjectRow };
+    },
+    [profile, supabase, loadDataForProfile, showToast]
+  );
+
+  const saveAttendanceSession = useCallback(
+    async (input: {
+      subjectId: string;
+      sessionDate: string;
+      mode: SessionMode;
+      entries: Array<{
+        studentId: string;
+        status: AttendanceStatus;
+        confidenceScore: number | null;
+        overrideNote?: string | null;
+      }>;
+    }): Promise<ActionResult<SessionRow>> => {
+      const teacher =
+        profile?.role === "teacher"
+          ? profile
+          : await getDefaultPortalUser(supabase, "teacher");
+      if (!teacher) {
+        return { ok: false, error: "Could not resolve default teacher profile." };
+      }
+
+      const { data: session, error: sessErr } = await supabase
+        .from("sessions")
+        .insert({
+          subject_id: input.subjectId,
+          teacher_id: teacher.id,
+          session_date: input.sessionDate,
+          mode: input.mode,
         })
+        .select("*")
+        .single();
+
+      if (sessErr || !session) {
+        return {
+          ok: false,
+          error: sessErr?.message ?? "Could not create attendance session.",
+        };
+      }
+
+      if (input.entries.length > 0) {
+        const rows = input.entries.map((entry) => ({
+          session_id: session.id,
+          student_id: entry.studentId,
+          status: entry.status,
+          confidence_score: entry.confidenceScore,
+          override_note: entry.overrideNote ?? null,
+        }));
+
+        const { error: attErr } = await supabase
+          .from("attendance")
+          .insert(rows);
+
+        if (attErr) {
+          return { ok: false, error: attErr.message };
+        }
+      }
+
+      await loadDataForProfile(teacher);
+      return { ok: true, data: session as SessionRow };
+    },
+    [profile, supabase, loadDataForProfile]
+  );
+
+  const updateAttendanceStatus = useCallback(
+    async (input: {
+      sessionId: string;
+      studentId: string;
+      status: AttendanceStatus;
+      overrideNote?: string | null;
+    }): Promise<ActionResult> => {
+      const teacher =
+        profile?.role === "teacher"
+          ? profile
+          : await getDefaultPortalUser(supabase, "teacher");
+      if (!teacher) {
+        return { ok: false, error: "Could not resolve default teacher profile." };
+      }
+
+      const { error } = await supabase.from("attendance").upsert(
+        {
+          session_id: input.sessionId,
+          student_id: input.studentId,
+          status: input.status,
+          override_note: input.overrideNote ?? null,
+        },
+        { onConflict: "session_id,student_id" }
       );
 
-      showToast(`Joined ${subject.code} · ${subject.title}`);
-      return { ok: true, subject };
+      if (error) {
+        return { ok: false, error: error.message };
+      }
+
+      await loadDataForProfile(teacher);
+      return { ok: true };
     },
-    [subjects, showToast]
+    [profile, supabase, loadDataForProfile]
   );
 
-  const recordSession = useCallback(
-    (
-      subjectId: string,
-      date: string,
-      label: string,
-      statuses: Record<string, AttendanceStatus>
-    ) => {
-      setSubjects((prev) =>
-        prev.map((subj) => {
-          if (subj.id !== subjectId) return subj;
-          const nextSession = {
-            id: `${subj.id}-${Date.now().toString(36)}`,
-            date,
-            label,
-            statuses,
-          };
-          return { ...subj, sessions: [...subj.sessions, nextSession] };
+  const saveFaceEnrollment = useCallback(
+    async (input: {
+      photoCount: number;
+      voiceBackup: boolean;
+    }): Promise<ActionResult> => {
+      const student =
+        profile?.role === "student"
+          ? profile
+          : await getDefaultPortalUser(supabase, "student");
+      if (!student) {
+        return { ok: false, error: "Could not resolve default student profile." };
+      }
+
+      const nowIso = new Date().toISOString();
+      const { data, error } = await supabase
+        .from("users")
+        .update({
+          face_enrolled_at: nowIso,
+          face_embedding: {
+            mock: true,
+            photoCount: input.photoCount,
+            voiceBackup: input.voiceBackup,
+            enrolledAt: nowIso,
+          },
         })
-      );
+        .eq("id", student.id)
+        .select("*")
+        .single();
+
+      if (error) {
+        return { ok: false, error: error.message };
+      }
+
+      setProfile(data as UserProfile);
+      showToast("Face enrollment saved to your profile.");
+      return { ok: true };
     },
-    []
+    [profile, supabase, showToast]
   );
 
-  const updateSessionStatus = useCallback(
-    (
-      subjectId: string,
-      sessionId: string,
-      studentId: string,
-      status: AttendanceStatus
-    ) => {
-      setSubjects((prev) =>
-        prev.map((subj) => {
-          if (subj.id !== subjectId) return subj;
-          return {
-            ...subj,
-            sessions: subj.sessions.map((sess) => {
-              if (sess.id !== sessionId) return sess;
-              return {
-                ...sess,
-                statuses: {
-                  ...sess.statuses,
-                  [studentId]: status,
-                },
-              };
-            }),
-          };
-        })
-      );
-    },
-    []
-  );
-
-  const saveEnrollment = useCallback(
-    (next: StudentEnrollment) => {
-      setEnrollment(next);
-      showToast("Face enrollment saved for classroom recognition.");
-    },
-    [showToast]
-  );
+  // No-op in login-free mode; TODO: restore supabase.auth.signOut() when re-enabling login
+  const signOut = useCallback(async () => {
+    setProfile(null);
+    setSubjects([]);
+  }, []);
 
   return (
     <LedgerContext.Provider
       value={{
+        profile,
+        role: profile?.role ?? activeRouteRole,
         subjects,
-        students,
-        role,
-        setRole,
+        loadingAuth,
+        loadingData,
+        refreshData,
+        refreshProfile,
         addSubject,
         addStudentToSubject,
         joinClassByCode,
-        recordSession,
-        updateSessionStatus,
-        enrollment,
-        saveEnrollment,
+        saveAttendanceSession,
+        updateAttendanceStatus,
+        saveFaceEnrollment,
+        signOut,
         toast,
         showToast,
         dismissToast,

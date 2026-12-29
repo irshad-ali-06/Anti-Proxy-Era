@@ -1,6 +1,6 @@
 "use client";
 
-import { AttendanceStatus, STATUS_META } from "@/data/demo";
+import { AttendanceStatus, STATUS_META } from "@/lib/types";
 
 export function StatusPill({
   status,

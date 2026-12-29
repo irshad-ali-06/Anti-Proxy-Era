@@ -1,27 +1,27 @@
 "use client";
 
-import { useCallback, useState } from "react";
+import { useCallback } from "react";
+import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { BookOpen } from "lucide-react";
 import { AttendanceShelf } from "@/components/three/AttendanceShelf";
-import { TornPaperLoginModal } from "@/components/TornPaperLoginModal";
-import type { Role } from "@/data/demo";
+import type { Role } from "@/lib/types";
 
 export default function HomePage() {
-  const [modalOpen, setModalOpen] = useState(false);
-  const [loginRole, setLoginRole] = useState<Role>("teacher");
-  const [bookOpen, setBookOpen] = useState(false);
+  const router = useRouter();
 
-  const handleOpenLogin = useCallback((role: Role) => {
-    setLoginRole(role);
-    setModalOpen(true);
-  }, []);
+  const handleOpenPortal = useCallback(
+    (role: Role) => {
+      router.push(role === "teacher" ? "/teacher" : "/student");
+    },
+    [router]
+  );
 
   return (
     <main className="relative h-dvh w-screen overflow-hidden bg-[#C6AE8E]">
       {/* Exact localized 2-volume AshenPress Three.js r181 scene */}
       <AttendanceShelf
-        onOpenLogin={handleOpenLogin}
-        onBookOpenChange={setBookOpen}
+        onOpenLogin={handleOpenPortal}
         className="h-full w-full"
       />
 
@@ -49,42 +49,29 @@ export default function HomePage() {
         </span>
       </header>
 
-      {/* Subtle floating quick-access pills near the bottom edge (z-40 so clickable even during 3D load, hidden when reveal sheet opens) */}
+      {/* Subtle floating direct portal pills near the bottom edge (z-40 so clickable even during 3D load) */}
       <nav
-        aria-label="Quick portal login"
-        className={`fixed inset-x-0 bottom-5 z-40 flex justify-center px-4 transition-all duration-300 sm:bottom-7 ${
-          bookOpen
-            ? "pointer-events-none translate-y-4 opacity-0"
-            : "pointer-events-auto translate-y-0 opacity-100"
-        }`}
+        aria-label="Direct portal entry"
+        className="fixed inset-x-0 bottom-5 z-40 flex justify-center px-4 sm:bottom-7"
       >
         <div className="inline-flex items-center gap-1 rounded-full border border-[#241A12]/14 bg-[#F7F1E6]/88 p-1 shadow-[0_10px_30px_-10px_rgba(36,26,18,0.28)] backdrop-blur-md">
-          <button
-            type="button"
-            onClick={() => handleOpenLogin("teacher")}
+          <Link
+            href="/teacher"
             className="inline-flex min-h-[44px] items-center gap-2 rounded-full px-4 text-xs font-semibold tracking-wide text-navy transition hover:bg-navy hover:text-[#FAF8F5] sm:px-5 sm:text-[13px]"
           >
             <span className="h-2 w-2 rounded-full bg-current opacity-85" />
-            Teacher Login
-          </button>
+            Teacher Portal
+          </Link>
           <span className="h-5 w-px bg-[#241A12]/15" aria-hidden="true" />
-          <button
-            type="button"
-            onClick={() => handleOpenLogin("student")}
+          <Link
+            href="/student"
             className="inline-flex min-h-[44px] items-center gap-2 rounded-full px-4 text-xs font-semibold tracking-wide text-burgundy transition hover:bg-burgundy hover:text-[#FAF8F5] sm:px-5 sm:text-[13px]"
           >
             <span className="h-2 w-2 rounded-full bg-current opacity-85" />
-            Student Login
-          </button>
+            Student Portal
+          </Link>
         </div>
       </nav>
-
-      {/* Tactile Torn-Paper Login Modal */}
-      <TornPaperLoginModal
-        open={modalOpen}
-        initialRole={loginRole}
-        onClose={() => setModalOpen(false)}
-      />
     </main>
   );
 }

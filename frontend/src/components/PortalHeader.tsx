@@ -1,8 +1,8 @@
 "use client";
 
 import Link from "next/link";
-import { ArrowLeft, BookOpen, LogOut } from "lucide-react";
-import type { Role } from "@/data/demo";
+import { ArrowLeft, ArrowLeftRight, BookOpen } from "lucide-react";
+import type { Role } from "@/lib/types";
 
 interface PortalHeaderProps {
   role: Role;
@@ -65,8 +65,8 @@ export function PortalHeader({ role, backHref, backLabel }: PortalHeaderProps) {
             href="/"
             className="inline-flex min-h-[40px] items-center gap-1.5 rounded-full border border-border-warm bg-surface px-3.5 text-xs font-medium text-stone transition hover:border-[#D4CBC0] hover:text-ink sm:text-sm"
           >
-            <LogOut className="h-3.5 w-3.5" />
-            <span>Sign Out</span>
+            <ArrowLeftRight className="h-3.5 w-3.5" />
+            <span>Switch Portal</span>
           </Link>
         </div>
       </div>

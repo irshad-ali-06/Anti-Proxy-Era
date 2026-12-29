@@ -2,10 +2,10 @@
 
 import { useEffect, useState } from "react";
 import { CheckCircle2, Mic, ShieldCheck, X } from "lucide-react";
-import type { Student } from "@/data/demo";
+import type { UserProfile } from "@/lib/types";
 
 interface VoiceDeskModalProps {
-  student: Student | null;
+  student: UserProfile | null;
   onClose: () => void;
   onConfirm: (studentId: string) => void;
 }
@@ -63,7 +63,9 @@ export function VoiceDeskModal({
         >
           {student.name}
         </h2>
-        <p className="font-mono text-xs text-stone">{student.rollNo}</p>
+        <p className="font-mono text-xs text-stone">
+          {student.roll_no ?? student.email}
+        </p>
 
         {/* Waveform preview stage */}
         <div className="mt-5 rounded-2xl border border-border-warm bg-canvas px-5 py-6">
@@ -75,9 +77,7 @@ export function VoiceDeskModal({
               <span
                 key={i}
                 className={`w-1.5 rounded-full transition-colors ${
-                  listening
-                    ? "animate-wave-bar bg-navy"
-                    : "bg-[#1E5238]"
+                  listening ? "animate-wave-bar bg-navy" : "bg-[#1E5238]"
                 }`}
                 style={{
                   height: `${Math.round(h * 56)}px`,
@@ -92,10 +92,10 @@ export function VoiceDeskModal({
             <span className="font-medium text-stone">
               {listening
                 ? "Listening for roll-call phrase..."
-                : "Phrase matched · “Present, Ma’am”"}
+                : "Phrase matched · “Present”"}
             </span>
             <span className="font-mono font-semibold text-navy">
-              {listening ? "Scanning" : `${student.voiceMatchScore}%`}
+              {listening ? "Scanning" : "92.4%"}
             </span>
           </div>
         </div>
@@ -105,7 +105,7 @@ export function VoiceDeskModal({
           <span>
             {listening
               ? "Analyzing pitch contour & room acoustics (preview simulation)."
-              : "Liveness check passed · Ready to mark student as Manual override."}
+              : "Liveness check passed · Ready to save Manual Present override."}
           </span>
         </div>
 
