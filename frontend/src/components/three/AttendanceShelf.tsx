@@ -13,7 +13,7 @@
  */
 
 import { useEffect, useRef, useState, type CSSProperties } from "react";
-import type { Role } from "@/data/demo";
+import type { Role } from "@/lib/types";
 import "./threeui.css";
 
 const SNAPSHOT_KEY_DESKTOP = "anti-proxy-shelf-snapshot-desktop-v1";
@@ -41,6 +41,7 @@ export function AttendanceShelf({
   );
   const [hostVisible, setHostVisible] = useState(true);
   const [shelfReady, setShelfReady] = useState(false);
+  const [iframeActive, setIframeActive] = useState(false);
   const [snapshot, setSnapshot] = useState<string | null>(null);
   const [checkedCache, setCheckedCache] = useState(false);
 
@@ -54,7 +55,7 @@ export function AttendanceShelf({
       });
   }, []);
 
-  // Hydrate instant repeat-visit JPEG snapshot from localStorage before first WebGL frame
+  // Hydrate instant repeat-visit JPEG snapshot first, then activate iframe on the next paint
   useEffect(() => {
     try {
       const isMobile = window.matchMedia("(max-width: 767px)").matches;
@@ -68,6 +69,10 @@ export function AttendanceShelf({
     } finally {
       setCheckedCache(true);
     }
+    const raf = window.requestAnimationFrame(() => {
+      setIframeActive(true);
+    });
+    return () => window.cancelAnimationFrame(raf);
   }, []);
 
   useEffect(() => {
@@ -154,8 +159,8 @@ export function AttendanceShelf({
         ...style,
       }}
     >
-      {/* Live interactive Three.js r181 2-volume scene */}
-      {mounted ? (
+      {/* Live interactive Three.js r181 2-volume scene (starts right after first paint of snapshot/loader) */}
+      {mounted && iframeActive ? (
         <iframe
           ref={iframeRef}
           title="Anti Proxy Era — Choose Your Volume"

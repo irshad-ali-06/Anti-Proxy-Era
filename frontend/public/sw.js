@@ -1,4 +1,4 @@
-const CACHE_NAME = "anti-proxy-3d-v1";
+const CACHE_NAME = "anti-proxy-3d-v2";
 
 const PRECACHE_ASSETS = [
   "/ashen-press/attendance-shelf.html",

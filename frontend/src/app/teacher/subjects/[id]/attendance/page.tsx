@@ -6,6 +6,7 @@ import {
   Camera,
   CheckCircle2,
   Film,
+  Loader2,
   Mic,
   RotateCcw,
   Save,
@@ -17,33 +18,22 @@ import { PortalHeader } from "@/components/PortalHeader";
 import { StatusPill } from "@/components/StatusPill";
 import { VoiceDeskModal } from "@/components/VoiceDeskModal";
 import { useLedger } from "@/context/LedgerContext";
+import { runAttendanceRecognition, USE_MOCK_ML } from "@/lib/ml-client";
 import {
   AttendanceStatus,
   computeStudentOverallStats,
   computeStudentSubjectStats,
   createSampleCaptureDataUrl,
-  DEFAULT_ABSENT_IDS,
   formatPct,
-  formatShortDate,
-  getEnrolledStudents,
-  type Student,
-} from "@/data/demo";
+  type UserProfile,
+} from "@/lib/types";
 
 interface CaptureAsset {
   id: string;
   name: string;
   url: string;
+  file?: File;
   kind: "photo" | "video";
-}
-
-function buildInitialDraftStatuses(
-  roster: Student[]
-): Record<string, AttendanceStatus> {
-  const map: Record<string, AttendanceStatus> = {};
-  for (const s of roster) {
-    map[s.id] = DEFAULT_ABSENT_IDS.includes(s.id) ? "absent" : "present_ai";
-  }
-  return map;
 }
 
 export default function TakeAttendancePage({
@@ -52,33 +42,34 @@ export default function TakeAttendancePage({
   params: Promise<{ id: string }>;
 }) {
   const { id } = use(params);
-  const { subjects, students, recordSession, showToast } = useLedger();
-  const subject = subjects.find((s) => s.id === id) ?? subjects[0];
-  const roster = useMemo(
-    () => getEnrolledStudents(subject, students),
-    [subject, students]
-  );
+  const { subjects, loadingAuth, loadingData, saveAttendanceSession, showToast } =
+    useLedger();
+  const subject = subjects.find((s) => s.id === id);
 
   const [step, setStep] = useState<1 | 2>(1);
-  const [captureMode, setCaptureMode] = useState<"photos" | "video">(
-    subject.type === "Lab" ? "video" : "photos"
+  const [captureMode, setCaptureMode] = useState<"photo" | "video">("photo");
+  const [sessionDate, setSessionDate] = useState(() =>
+    new Date().toISOString().slice(0, 10)
   );
-  const [sessionDate, setSessionDate] = useState("2026-12-27");
   const [photos, setPhotos] = useState<CaptureAsset[]>([]);
   const [videoAsset, setVideoAsset] = useState<CaptureAsset | null>(null);
   const [dragging, setDragging] = useState(false);
   const [scanning, setScanning] = useState(false);
+  const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
-  const [statuses, setStatuses] = useState<Record<string, AttendanceStatus>>(
-    () => buildInitialDraftStatuses(roster)
-  );
-  const [voiceStudent, setVoiceStudent] = useState<Student | null>(null);
+  const [statuses, setStatuses] = useState<Record<string, AttendanceStatus>>({});
+  const [confidences, setConfidences] = useState<Record<string, number | null>>({});
+  const [defaultAbsentIds, setDefaultAbsentIds] = useState<string[]>([]);
+  const [voiceStudent, setVoiceStudent] = useState<UserProfile | null>(null);
 
   const photoInputRef = useRef<HTMLInputElement>(null);
   const videoInputRef = useRef<HTMLInputElement>(null);
 
-  const hasMedia = captureMode === "photos" ? photos.length > 0 : Boolean(videoAsset);
+  const roster = subject?.enrolledStudents ?? [];
+  const hasMedia =
+    captureMode === "photo" ? photos.length > 0 : Boolean(videoAsset);
 
   const addPhotoFiles = (files: FileList | null) => {
     if (!files) return;
@@ -88,6 +79,7 @@ export default function TakeAttendancePage({
       id: `${Date.now()}-${idx}`,
       name: f.name,
       url: URL.createObjectURL(f),
+      file: f,
       kind: "photo",
     }));
     setPhotos((prev) => [...prev, ...next]);
@@ -100,12 +92,13 @@ export default function TakeAttendancePage({
       id: `${Date.now()}`,
       name: f.name,
       url: URL.createObjectURL(f),
+      file: f,
       kind: "video",
     });
   };
 
   const loadSample = () => {
-    if (captureMode === "photos") {
+    if (captureMode === "photo") {
       setPhotos([
         {
           id: "sample-1",
@@ -136,14 +129,50 @@ export default function TakeAttendancePage({
     }
   };
 
-  const handleRunRecognition = () => {
+  const handleRunRecognition = async () => {
+    if (!subject) return;
+    setError(null);
     setScanning(true);
     setSaved(false);
-    window.setTimeout(() => {
-      setStatuses(buildInitialDraftStatuses(roster));
-      setScanning(false);
+    try {
+      const files =
+        captureMode === "photo"
+          ? photos.map((p) => p.file).filter((f): f is File => Boolean(f))
+          : videoAsset?.file
+          ? [videoAsset.file]
+          : [];
+
+      const results = await runAttendanceRecognition({
+        subjectId: subject.id,
+        mode: captureMode,
+        roster,
+        files,
+      });
+
+      const nextStatuses: Record<string, AttendanceStatus> = {};
+      const nextConf: Record<string, number | null> = {};
+      const absents: string[] = [];
+
+      for (const r of results) {
+        if (r.detected) {
+          nextStatuses[r.studentId] = "present";
+          nextConf[r.studentId] = r.confidenceScore;
+        } else {
+          nextStatuses[r.studentId] = "absent";
+          nextConf[r.studentId] = null;
+          absents.push(r.studentId);
+        }
+      }
+
+      setStatuses(nextStatuses);
+      setConfidences(nextConf);
+      setDefaultAbsentIds(absents);
       setStep(2);
-    }, 1200);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Recognition failed.");
+    } finally {
+      setScanning(false);
+    }
   };
 
   const counts = useMemo(() => {
@@ -154,8 +183,8 @@ export default function TakeAttendancePage({
     let absent = 0;
     for (const s of roster) {
       const st = statuses[s.id] ?? "absent";
-      if (st === "present_ai") ai++;
-      else if (st === "manual") manual++;
+      if (st === "present") ai++;
+      else if (st === "manual_present") manual++;
       else if (st === "medical") medical++;
       else if (st === "fest") fest++;
       else absent++;
@@ -173,25 +202,82 @@ export default function TakeAttendancePage({
     setSaved(false);
   };
 
-  const handleSaveSession = () => {
-    recordSession(subject.id, sessionDate, formatShortDate(sessionDate), statuses);
-    setSaved(true);
-    showToast(
-      `Saved ${subject.code} session · ${counts.presentTotal}/${roster.length} present.`,
-      {
-        actionLabel: "Open Report",
-        actionHref: `/teacher/subjects/${subject.id}/report`,
+  const handleSaveSession = async () => {
+    if (!subject) return;
+    setError(null);
+    setSaving(true);
+    try {
+      const entries = roster.map((s) => {
+        const status = statuses[s.id] ?? "absent";
+        return {
+          studentId: s.id,
+          status,
+          confidenceScore: status === "present" ? (confidences[s.id] ?? null) : null,
+          overrideNote:
+            status === "manual_present" ||
+            status === "medical" ||
+            status === "fest"
+              ? `Marked ${status.replace("_", " ")} during session review`
+              : null,
+        };
+      });
+
+      const res = await saveAttendanceSession({
+        subjectId: subject.id,
+        sessionDate,
+        mode: captureMode,
+        entries,
+      });
+
+      if (!res.ok) {
+        setError(res.error ?? "Could not save session.");
+        return;
       }
-    );
+
+      setSaved(true);
+      showToast(
+        `Saved ${subject.code} session · ${counts.presentTotal}/${roster.length} present.`,
+        {
+          actionLabel: "Open Report",
+          actionHref: `/teacher/subjects/${subject.id}/report`,
+        }
+      );
+    } finally {
+      setSaving(false);
+    }
   };
+
+  if (loadingAuth || loadingData) {
+    return (
+      <div className="min-h-screen bg-canvas">
+        <PortalHeader role="teacher" backHref="/teacher" backLabel="All Subjects" />
+        <div className="flex items-center justify-center gap-2 py-24 text-sm text-stone">
+          <Loader2 className="h-4 w-4 animate-spin text-navy" />
+          Loading subject roster…
+        </div>
+      </div>
+    );
+  }
+
+  if (!subject) {
+    return (
+      <div className="min-h-screen bg-canvas">
+        <PortalHeader role="teacher" backHref="/teacher" backLabel="All Subjects" />
+        <div className="mx-auto max-w-xl px-4 py-20 text-center">
+          <h1 className="font-display text-3xl font-medium text-ink">
+            Subject not found
+          </h1>
+          <p className="mt-2 text-sm text-stone">
+            Return to your Teacher dashboard to select a valid subject.
+          </p>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="min-h-screen bg-canvas pb-28">
-      <PortalHeader
-        role="teacher"
-        backHref="/teacher"
-        backLabel="All Subjects"
-      />
+      <PortalHeader role="teacher" backHref="/teacher" backLabel="All Subjects" />
 
       <main className="mx-auto max-w-5xl px-4 py-8 sm:px-6 sm:py-10">
         {/* Page title & step indicator */}
@@ -203,11 +289,12 @@ export default function TakeAttendancePage({
               </span>
               <span className="text-[#C8C0B2]">·</span>
               <span className="text-xs font-medium text-stone">
-                {subject.type} · {subject.semester}
+                {subject.class_type === "lab" ? "Lab" : "Lecture"} ·{" "}
+                {roster.length} enrolled
               </span>
             </div>
             <h1 className="mt-1.5 font-display text-3xl font-medium tracking-tight text-ink sm:text-[38px]">
-              {subject.title}
+              {subject.name}
             </h1>
           </div>
 
@@ -245,17 +332,22 @@ export default function TakeAttendancePage({
           </div>
         </div>
 
+        {error ? (
+          <p className="mt-5 rounded-xl border border-[#E8C5CA] bg-[#FBF0F1] px-4 py-3 text-xs font-medium text-[#882531]">
+            {error}
+          </p>
+        ) : null}
+
         {/* STEP 1 — CAPTURE */}
         {step === 1 ? (
           <section className="mt-8 space-y-6">
             <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
-              {/* Segmented mode switcher */}
               <div className="inline-flex rounded-full border border-border-warm bg-[#EFECE5] p-1">
                 <button
                   type="button"
-                  onClick={() => setCaptureMode("photos")}
+                  onClick={() => setCaptureMode("photo")}
                   className={`inline-flex min-h-[40px] items-center gap-2 rounded-full px-4 text-xs font-semibold transition sm:text-sm ${
-                    captureMode === "photos"
+                    captureMode === "photo"
                       ? "bg-surface text-ink shadow-xs"
                       : "text-stone hover:text-ink"
                   }`}
@@ -283,11 +375,10 @@ export default function TakeAttendancePage({
                 className="inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-full border border-border-warm bg-surface px-4 text-xs font-semibold text-navy transition hover:border-[#C5D1E0] hover:bg-[#F3F6FA]"
               >
                 <Sparkles className="h-3.5 w-3.5" />
-                Load Sample {captureMode === "photos" ? "Photos" : "Clip"}
+                Load Sample {captureMode === "photo" ? "Photos" : "Clip"}
               </button>
             </div>
 
-            {/* Drop zone + scanning animation */}
             <div
               onDragOver={(e) => {
                 e.preventDefault();
@@ -297,7 +388,7 @@ export default function TakeAttendancePage({
               onDrop={(e) => {
                 e.preventDefault();
                 setDragging(false);
-                if (captureMode === "photos") addPhotoFiles(e.dataTransfer.files);
+                if (captureMode === "photo") addPhotoFiles(e.dataTransfer.files);
                 else setVideoFile(e.dataTransfer.files);
               }}
               className={`editorial-card relative overflow-hidden rounded-3xl border-2 border-dashed p-6 text-center transition sm:p-9 ${
@@ -306,7 +397,6 @@ export default function TakeAttendancePage({
                   : "border-[#D6CFC2] bg-surface"
               }`}
             >
-              {/* AI Scanning overlay */}
               {scanning ? (
                 <div className="absolute inset-0 z-20 flex flex-col items-center justify-center bg-[#142338]/90 px-6 text-[#FAF8F5] backdrop-blur-xs">
                   <div className="pointer-events-none absolute inset-x-0 top-0 h-24 animate-scan-sweep bg-gradient-to-b from-transparent via-[#8AC7A3]/35 to-transparent" />
@@ -315,7 +405,9 @@ export default function TakeAttendancePage({
                     Running AI Recognition…
                   </p>
                   <p className="mt-1.5 font-mono text-xs tracking-wide text-[#CBD6E2]">
-                    Aligning faces · Checking liveness · Matching {roster.length} enrolled profiles
+                    {USE_MOCK_ML ? "Simulated ML preview" : "Connecting to ML API"} ·
+                    Matching {roster.length} enrolled profile
+                    {roster.length === 1 ? "" : "s"}
                   </p>
                 </div>
               ) : null}
@@ -338,7 +430,7 @@ export default function TakeAttendancePage({
               />
 
               <div className="mx-auto grid h-14 w-14 place-items-center rounded-2xl border border-border-warm bg-canvas text-navy">
-                {captureMode === "photos" ? (
+                {captureMode === "photo" ? (
                   <Upload className="h-6 w-6" strokeWidth={1.75} />
                 ) : (
                   <Film className="h-6 w-6" strokeWidth={1.75} />
@@ -346,12 +438,12 @@ export default function TakeAttendancePage({
               </div>
 
               <h2 className="mt-4 font-display text-2xl font-medium text-ink">
-                {captureMode === "photos"
+                {captureMode === "photo"
                   ? "Drop classroom photos here"
                   : "Upload a 15-second lab pan clip"}
               </h2>
               <p className="mx-auto mt-1.5 max-w-md text-sm text-stone">
-                {captureMode === "photos"
+                {captureMode === "photo"
                   ? "Capture front, mid, and back rows from your phone or upload up to 8 clear frames."
                   : "Record a steady panoramic sweep across lab benches in good lighting."}
               </p>
@@ -360,14 +452,14 @@ export default function TakeAttendancePage({
                 <button
                   type="button"
                   onClick={() =>
-                    captureMode === "photos"
+                    captureMode === "photo"
                       ? photoInputRef.current?.click()
                       : videoInputRef.current?.click()
                   }
                   className="inline-flex min-h-[44px] items-center gap-2 rounded-full border border-[#D4CCC0] bg-canvas px-5 text-xs font-semibold text-ink transition hover:bg-[#EFECE4]"
                 >
                   <Camera className="h-4 w-4" />
-                  {captureMode === "photos"
+                  {captureMode === "photo"
                     ? `Choose Photos (${photos.length}/8)`
                     : videoAsset
                     ? "Replace Video"
@@ -375,8 +467,7 @@ export default function TakeAttendancePage({
                 </button>
               </div>
 
-              {/* Previews */}
-              {captureMode === "photos" && photos.length > 0 ? (
+              {captureMode === "photo" && photos.length > 0 ? (
                 <div className="mt-8 grid grid-cols-2 gap-3 text-left sm:grid-cols-3 md:grid-cols-4">
                   {photos.map((photo) => (
                     <div
@@ -438,20 +529,19 @@ export default function TakeAttendancePage({
               ) : null}
             </div>
 
-            {/* Run AI CTA */}
             <div className="flex flex-col items-center justify-between gap-3 rounded-2xl border border-border-warm bg-surface px-5 py-4 sm:flex-row">
               <p className="text-sm text-stone">
-                {hasMedia
-                  ? captureMode === "photos"
-                    ? `${photos.length} classroom frame${photos.length > 1 ? "s" : ""} staged for recognition.`
-                    : `Lab clip ready for frame-by-frame matching.`
-                  : "Upload a photo/clip — or use Sample Preview — to launch recognition."}
+                {roster.length === 0
+                  ? `Enroll students using code ${subject.join_code} before taking attendance.`
+                  : hasMedia
+                  ? `${captureMode === "photo" ? `${photos.length} frame(s)` : "Lab clip"} staged · Mock ML active (${USE_MOCK_ML ? "saves real rows to Supabase" : "live API"}).`
+                  : "Upload media — or use Load Sample — then run recognition."}
               </p>
               <button
                 type="button"
-                disabled={scanning}
+                disabled={scanning || roster.length === 0}
                 onClick={handleRunRecognition}
-                className="inline-flex min-h-[46px] w-full shrink-0 items-center justify-center gap-2 rounded-full bg-navy px-6 text-sm font-semibold text-[#FAF8F5] shadow-sm transition hover:brightness-110 disabled:opacity-60 sm:w-auto"
+                className="inline-flex min-h-[46px] w-full shrink-0 items-center justify-center gap-2 rounded-full bg-navy px-6 text-sm font-semibold text-[#FAF8F5] shadow-sm transition hover:brightness-110 disabled:opacity-50 sm:w-auto"
               >
                 <Sparkles className="h-4 w-4" />
                 Run AI Recognition
@@ -461,7 +551,6 @@ export default function TakeAttendancePage({
         ) : (
           /* STEP 2 — REVIEW & OVERRIDES */
           <section className="mt-7 space-y-5">
-            {/* Summary strip */}
             <div className="editorial-card flex flex-col gap-4 rounded-2xl px-5 py-4 sm:flex-row sm:items-center sm:justify-between">
               <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
                 <span className="font-display text-xl font-medium text-ink sm:text-2xl">
@@ -494,7 +583,6 @@ export default function TakeAttendancePage({
               </button>
             </div>
 
-            {/* Student review list */}
             <div className="editorial-card overflow-hidden rounded-2xl">
               <div className="hidden grid-cols-[100px_1.5fr_88px_88px_72px_130px_230px] items-center gap-3 border-b border-border-warm bg-[#F5F2EC] px-5 py-3 text-[11px] font-semibold uppercase tracking-[0.12em] text-stone lg:grid">
                 <span>Roll No</span>
@@ -511,17 +599,19 @@ export default function TakeAttendancePage({
                   <p className="px-6 py-10 text-center text-sm text-stone">
                     No students enrolled in {subject.code} yet. Share join code{" "}
                     <span className="font-mono font-semibold text-navy">
-                      {subject.joinCode}
+                      {subject.join_code}
                     </span>{" "}
                     or add students from the Report page.
                   </p>
                 ) : null}
+
                 {roster.map((student) => {
                   const status = statuses[student.id] ?? "absent";
                   const subjStats = computeStudentSubjectStats(subject, student.id);
                   const overallStats = computeStudentOverallStats(subjects, student.id);
-                  const wasDefaultAbsent = DEFAULT_ABSENT_IDS.includes(student.id);
+                  const wasDefaultAbsent = defaultAbsentIds.includes(student.id);
                   const showOverrides = status === "absent" || wasDefaultAbsent;
+                  const conf = confidences[student.id];
 
                   return (
                     <div
@@ -530,10 +620,9 @@ export default function TakeAttendancePage({
                         status === "absent" ? "bg-[#FDF7F8]" : "bg-surface"
                       }`}
                     >
-                      {/* Roll No & Name (mobile stacked top) */}
                       <div className="flex items-baseline justify-between lg:contents">
                         <span className="font-mono text-xs font-semibold text-navy">
-                          {student.rollNo}
+                          {student.roll_no ?? "—"}
                         </span>
                         <span className="lg:hidden">
                           <StatusPill status={status} />
@@ -547,52 +636,55 @@ export default function TakeAttendancePage({
                         {student.name}
                       </p>
 
-                      {/* Numeric stats */}
                       <div className="flex items-center gap-5 text-xs lg:contents">
                         <div className="flex items-baseline gap-1.5 lg:justify-end">
                           <span className="text-stone lg:hidden">Subj</span>
                           <span
                             className={`font-mono text-xs font-semibold tabular-nums ${
-                              subjStats.percentage < 75 ? "text-[#882531]" : "text-ink"
+                              subjStats.total > 0 && subjStats.percentage < 75
+                                ? "text-[#882531]"
+                                : "text-ink"
                             }`}
                           >
-                            {formatPct(subjStats.percentage)}
+                            {subjStats.total > 0
+                              ? formatPct(subjStats.percentage)
+                              : "—"}
                           </span>
                         </div>
                         <div className="flex items-baseline gap-1.5 lg:justify-end">
                           <span className="text-stone lg:hidden">Overall</span>
                           <span
                             className={`font-mono text-xs font-medium tabular-nums ${
-                              overallStats.percentage < 75
+                              overallStats.total > 0 && overallStats.percentage < 75
                                 ? "text-[#882531]"
                                 : "text-stone"
                             }`}
                           >
-                            {formatPct(overallStats.percentage)}
+                            {overallStats.total > 0
+                              ? formatPct(overallStats.percentage)
+                              : "—"}
                           </span>
                         </div>
                         <div className="flex items-baseline gap-1.5 lg:justify-end">
                           <span className="text-stone lg:hidden">AI</span>
                           <span className="font-mono text-xs tabular-nums text-stone">
-                            {status === "present_ai"
-                              ? `${student.baseAiConfidence}%`
+                            {status === "present" && conf != null
+                              ? `${Math.round(conf)}%`
                               : "—"}
                           </span>
                         </div>
                       </div>
 
-                      {/* Desktop status badge */}
                       <div className="hidden lg:block">
                         <StatusPill status={status} />
                       </div>
 
-                      {/* Override controls */}
                       <div className="flex flex-wrap items-center gap-1.5 lg:justify-end">
                         {showOverrides ? (
                           <>
                             {(
                               [
-                                ["manual", "Manual"],
+                                ["manual_present", "Manual"],
                                 ["medical", "Medical"],
                                 ["fest", "Fest"],
                               ] as const
@@ -647,7 +739,6 @@ export default function TakeAttendancePage({
         )}
       </main>
 
-      {/* Sticky bottom bar on Step 2 */}
       {step === 2 ? (
         <div className="fixed inset-x-0 bottom-0 z-30 border-t border-border-warm bg-canvas/95 backdrop-blur-md">
           <div className="mx-auto flex max-w-5xl flex-wrap items-center justify-between gap-3 px-4 py-3.5 sm:px-6">
@@ -663,10 +754,13 @@ export default function TakeAttendancePage({
 
             <button
               type="button"
+              disabled={saving || roster.length === 0}
               onClick={handleSaveSession}
-              className="inline-flex min-h-[46px] items-center justify-center gap-2 rounded-full bg-navy px-6 text-sm font-semibold text-[#FAF8F5] shadow-md transition hover:brightness-110"
+              className="inline-flex min-h-[46px] items-center justify-center gap-2 rounded-full bg-navy px-6 text-sm font-semibold text-[#FAF8F5] shadow-md transition hover:brightness-110 disabled:opacity-55"
             >
-              {saved ? (
+              {saving ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : saved ? (
                 <>
                   <CheckCircle2 className="h-4 w-4 text-[#93D8B0]" />
                   Session Saved
@@ -686,7 +780,7 @@ export default function TakeAttendancePage({
         student={voiceStudent}
         onClose={() => setVoiceStudent(null)}
         onConfirm={(studentId) => {
-          setStudentStatus(studentId, "manual");
+          setStudentStatus(studentId, "manual_present");
           setVoiceStudent(null);
           const s = roster.find((x) => x.id === studentId);
           if (s) showToast(`Voice verified — ${s.name} marked Manual.`);

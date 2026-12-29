@@ -2,9 +2,10 @@
 
 import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
-import { ArrowRight, X } from "lucide-react";
+import { ArrowRight, Loader2, X } from "lucide-react";
 import { useLedger } from "@/context/LedgerContext";
-import type { Role } from "@/data/demo";
+import { createClient } from "@/lib/supabase/client";
+import type { Role } from "@/lib/types";
 
 interface TornPaperLoginModalProps {
   open: boolean;
@@ -18,22 +19,23 @@ export function TornPaperLoginModal({
   onClose,
 }: TornPaperLoginModalProps) {
   const router = useRouter();
-  const { setRole } = useLedger();
+  const { refreshProfile } = useLedger();
+
   const [selectedRole, setSelectedRole] = useState<Role>(initialRole);
   const [mode, setMode] = useState<"signin" | "register">("signin");
   const [name, setName] = useState("");
-  const [email, setEmail] = useState(
-    initialRole === "teacher" ? "ananya.rao@college.edu" : "rohan.d@college.edu"
-  );
-  const [password, setPassword] = useState("••••••••••");
+  const [rollNo, setRollNo] = useState("");
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [feedback, setFeedback] = useState<{
+    kind: "error" | "info";
+    text: string;
+  } | null>(null);
 
   useEffect(() => {
     setSelectedRole(initialRole);
-    setEmail(
-      initialRole === "teacher"
-        ? "ananya.rao@college.edu"
-        : "rohan.d@college.edu"
-    );
+    setFeedback(null);
   }, [initialRole, open]);
 
   useEffect(() => {
@@ -49,15 +51,128 @@ export function TornPaperLoginModal({
 
   const isTeacher = selectedRole === "teacher";
 
-  const enterPortal = () => {
-    setRole(selectedRole);
-    onClose();
-    router.push(isTeacher ? "/teacher" : "/student");
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setFeedback(null);
+    setBusy(true);
+
+    try {
+      const supabase = createClient();
+
+      if (mode === "register") {
+        if (!name.trim()) {
+          setFeedback({ kind: "error", text: "Please enter your full name." });
+          return;
+        }
+        if (selectedRole === "student" && !rollNo.trim()) {
+          setFeedback({
+            kind: "error",
+            text: "Please enter your Roll Number.",
+          });
+          return;
+        }
+
+        const { data, error } = await supabase.auth.signUp({
+          email: email.trim().toLowerCase(),
+          password,
+          options: {
+            data: {
+              name: name.trim(),
+              role: selectedRole,
+              roll_no:
+                selectedRole === "student" ? rollNo.trim().toUpperCase() : null,
+            },
+          },
+        });
+
+        if (error) {
+          setFeedback({ kind: "error", text: error.message });
+          return;
+        }
+
+        if (!data.session) {
+          setFeedback({
+            kind: "info",
+            text: "Account created. Check your email to confirm your address, then sign in.",
+          });
+          setMode("signin");
+          return;
+        }
+
+        const profile = await refreshProfile();
+        onClose();
+        router.push(
+          (profile?.role ?? selectedRole) === "teacher" ? "/teacher" : "/student"
+        );
+      } else {
+        const { error } = await supabase.auth.signInWithPassword({
+          email: email.trim().toLowerCase(),
+          password,
+        });
+
+        if (error) {
+          setFeedback({ kind: "error", text: error.message });
+          return;
+        }
+
+        const profile = await refreshProfile();
+        onClose();
+        router.push(
+          (profile?.role ?? selectedRole) === "teacher" ? "/teacher" : "/student"
+        );
+      }
+    } finally {
+      setBusy(false);
+    }
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    enterPortal();
+  const handleGoogleSignIn = async () => {
+    setFeedback(null);
+    setBusy(true);
+    try {
+      const supabase = createClient();
+      const { data, error } = await supabase.auth.signInWithOAuth({
+        provider: "google",
+        options: {
+          redirectTo: `${window.location.origin}/auth/callback?role=${selectedRole}`,
+          skipBrowserRedirect: true,
+        },
+      });
+      if (error || !data?.url) {
+        setFeedback({
+          kind: "error",
+          text:
+            error?.message ??
+            "Could not start Google sign-in. Check Supabase Auth provider settings.",
+        });
+        return;
+      }
+
+      // Verify provider is enabled before navigating away to avoid raw JSON error screens
+      const checkRes = await fetch(data.url, { redirect: "manual" });
+      if (checkRes.type === "opaqueredirect" || checkRes.status === 302) {
+        window.location.href = data.url;
+        return;
+      }
+      if (!checkRes.ok) {
+        const body = (await checkRes.json().catch(() => null)) as {
+          msg?: string;
+        } | null;
+        setFeedback({
+          kind: "info",
+          text:
+            body?.msg?.includes("not enabled")
+              ? "Google Sign-In is not enabled in Supabase Auth yet. Enable Google under Authentication → Providers, or sign in with Email & Password."
+              : body?.msg ??
+                "Google Sign-In is unavailable right now. Please use Email & Password.",
+        });
+        return;
+      }
+
+      window.location.href = data.url;
+    } finally {
+      setBusy(false);
+    }
   };
 
   return (
@@ -74,7 +189,7 @@ export function TornPaperLoginModal({
       />
 
       {/* Torn-paper card wrapper */}
-      <div className="animate-modal-rise relative w-full max-w-[440px]">
+      <div className="animate-modal-rise relative max-h-[92vh] w-full max-w-[440px] overflow-y-auto">
         {/* Deckle torn top edge SVG */}
         <svg
           viewBox="0 0 440 18"
@@ -100,7 +215,9 @@ export function TornPaperLoginModal({
 
           {/* Header */}
           <p className="text-[11px] font-semibold uppercase tracking-[0.18em] text-stone">
-            {isTeacher ? "Volume I · Faculty Edition" : "Volume II · Student Edition"}
+            {isTeacher
+              ? "Volume I · Faculty Edition"
+              : "Volume II · Student Edition"}
           </p>
           <h2
             id="login-modal-title"
@@ -124,11 +241,7 @@ export function TornPaperLoginModal({
                   type="button"
                   onClick={() => {
                     setSelectedRole(r);
-                    setEmail(
-                      r === "teacher"
-                        ? "ananya.rao@college.edu"
-                        : "rohan.d@college.edu"
-                    );
+                    setFeedback(null);
                   }}
                   className={`min-h-[40px] rounded-full text-sm font-medium transition ${
                     active
@@ -148,7 +261,10 @@ export function TornPaperLoginModal({
           <div className="mt-5 flex gap-5 border-b border-[#E2D9C9]">
             <button
               type="button"
-              onClick={() => setMode("signin")}
+              onClick={() => {
+                setMode("signin");
+                setFeedback(null);
+              }}
               className={`pb-2.5 text-sm font-medium transition ${
                 mode === "signin"
                   ? "border-b-2 border-ink text-ink"
@@ -159,7 +275,10 @@ export function TornPaperLoginModal({
             </button>
             <button
               type="button"
-              onClick={() => setMode("register")}
+              onClick={() => {
+                setMode("register");
+                setFeedback(null);
+              }}
               className={`pb-2.5 text-sm font-medium transition ${
                 mode === "register"
                   ? "border-b-2 border-ink text-ink"
@@ -172,22 +291,47 @@ export function TornPaperLoginModal({
 
           <form onSubmit={handleSubmit} className="mt-4 space-y-3.5">
             {mode === "register" ? (
-              <div>
-                <label
-                  htmlFor="login-name"
-                  className="mb-1.5 block text-xs font-medium tracking-wide text-stone"
-                >
-                  Full Name
-                </label>
-                <input
-                  id="login-name"
-                  type="text"
-                  value={name}
-                  onChange={(e) => setName(e.target.value)}
-                  placeholder={isTeacher ? "Prof. Ananya Rao" : "Rohan Deshmukh"}
-                  className="min-h-[44px] w-full rounded-xl border border-[#DBD2C1] bg-white/90 px-3.5 text-sm text-ink outline-none transition placeholder:text-[#9D978C] focus:border-navy focus:ring-2 focus:ring-navy/10"
-                />
-              </div>
+              <>
+                <div>
+                  <label
+                    htmlFor="login-name"
+                    className="mb-1.5 block text-xs font-medium tracking-wide text-stone"
+                  >
+                    Full Name
+                  </label>
+                  <input
+                    id="login-name"
+                    type="text"
+                    required
+                    value={name}
+                    onChange={(e) => setName(e.target.value)}
+                    placeholder={
+                      isTeacher ? "Prof. Ananya Rao" : "Rohan Deshmukh"
+                    }
+                    className="min-h-[44px] w-full rounded-xl border border-[#DBD2C1] bg-white/90 px-3.5 text-sm text-ink outline-none transition placeholder:text-[#9D978C] focus:border-ink focus:ring-2 focus:ring-ink/10"
+                  />
+                </div>
+
+                {selectedRole === "student" ? (
+                  <div>
+                    <label
+                      htmlFor="login-roll"
+                      className="mb-1.5 block text-xs font-medium tracking-wide text-stone"
+                    >
+                      Roll Number
+                    </label>
+                    <input
+                      id="login-roll"
+                      type="text"
+                      required
+                      value={rollNo}
+                      onChange={(e) => setRollNo(e.target.value.toUpperCase())}
+                      placeholder="23CS003"
+                      className="min-h-[44px] w-full rounded-xl border border-[#DBD2C1] bg-white/90 px-3.5 font-mono text-sm uppercase text-ink outline-none transition placeholder:text-[#9D978C] focus:border-burgundy focus:ring-2 focus:ring-burgundy/10"
+                    />
+                  </div>
+                ) : null}
+              </>
             ) : null}
 
             <div>
@@ -203,7 +347,10 @@ export function TornPaperLoginModal({
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
                 required
-                className="min-h-[44px] w-full rounded-xl border border-[#DBD2C1] bg-white/90 px-3.5 text-sm text-ink outline-none transition focus:border-ink focus:ring-2 focus:ring-ink/10"
+                placeholder={
+                  isTeacher ? "faculty@college.edu" : "student@college.edu"
+                }
+                className="min-h-[44px] w-full rounded-xl border border-[#DBD2C1] bg-white/90 px-3.5 text-sm text-ink outline-none transition placeholder:text-[#9D978C] focus:border-ink focus:ring-2 focus:ring-ink/10"
               />
             </div>
 
@@ -217,22 +364,44 @@ export function TornPaperLoginModal({
               <input
                 id="login-password"
                 type="password"
+                minLength={6}
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 required
-                className="min-h-[44px] w-full rounded-xl border border-[#DBD2C1] bg-white/90 px-3.5 text-sm text-ink outline-none transition focus:border-ink focus:ring-2 focus:ring-ink/10"
+                placeholder="At least 6 characters"
+                className="min-h-[44px] w-full rounded-xl border border-[#DBD2C1] bg-white/90 px-3.5 text-sm text-ink outline-none transition placeholder:text-[#9D978C] focus:border-ink focus:ring-2 focus:ring-ink/10"
               />
             </div>
 
-            {/* Primary Preview Portal CTA */}
+            {feedback ? (
+              <p
+                className={`rounded-xl border px-3.5 py-2.5 text-xs font-medium leading-relaxed ${
+                  feedback.kind === "error"
+                    ? "border-[#E8C5CA] bg-[#FBF0F1] text-[#882531]"
+                    : "border-[#CBD8E6] bg-[#EDF2F7] text-navy"
+                }`}
+              >
+                {feedback.text}
+              </p>
+            ) : null}
+
             <button
               type="submit"
-              className={`mt-2 flex min-h-[48px] w-full items-center justify-center gap-2 rounded-full text-sm font-semibold text-[#FAF8F5] shadow-md transition hover:-translate-y-0.5 hover:brightness-110 active:translate-y-0 ${
+              disabled={busy}
+              className={`mt-2 flex min-h-[48px] w-full items-center justify-center gap-2 rounded-full text-sm font-semibold text-[#FAF8F5] shadow-md transition hover:-translate-y-0.5 hover:brightness-110 active:translate-y-0 disabled:opacity-60 ${
                 isTeacher ? "bg-navy" : "bg-burgundy"
               }`}
             >
-              Preview Portal
-              <ArrowRight className="h-4 w-4" />
+              {busy ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <>
+                  {mode === "signin"
+                    ? `Sign In as ${isTeacher ? "Teacher" : "Student"}`
+                    : `Register as ${isTeacher ? "Teacher" : "Student"}`}
+                  <ArrowRight className="h-4 w-4" />
+                </>
+              )}
             </button>
           </form>
 
@@ -246,8 +415,9 @@ export function TornPaperLoginModal({
 
           <button
             type="button"
-            onClick={enterPortal}
-            className="flex min-h-[46px] w-full items-center justify-center gap-2.5 rounded-full border border-[#D8CEBC] bg-white/95 text-sm font-medium text-ink shadow-xs transition hover:border-[#C5BA9F] hover:bg-white"
+            disabled={busy}
+            onClick={handleGoogleSignIn}
+            className="flex min-h-[46px] w-full items-center justify-center gap-2.5 rounded-full border border-[#D8CEBC] bg-white/95 text-sm font-medium text-ink shadow-xs transition hover:border-[#C5BA9F] hover:bg-white disabled:opacity-60"
           >
             <svg viewBox="0 0 24 24" className="h-4 w-4" aria-hidden="true">
               <path
@@ -271,7 +441,7 @@ export function TornPaperLoginModal({
           </button>
 
           <p className="mt-4 text-center text-[11px] leading-relaxed text-stone">
-            Interactive UI prototype · Local session data only
+            Secured by Supabase Auth · Role-isolated portals
           </p>
         </div>
 

@@ -5,6 +5,7 @@ import * as XLSX from "xlsx";
 import {
   AlertTriangle,
   Download,
+  Loader2,
   MessageCircle,
   Search,
   SlidersHorizontal,
@@ -22,12 +23,11 @@ import {
   computeStudentSubjectStats,
   computeSubjectSummary,
   formatPct,
-  getEnrolledStudents,
-} from "@/data/demo";
+} from "@/lib/types";
 
 const ADJUST_OPTIONS: Array<{ status: AttendanceStatus; label: string }> = [
   { status: "absent", label: "Absent" },
-  { status: "manual", label: "Manual" },
+  { status: "manual_present", label: "Manual" },
   { status: "medical", label: "Medical" },
   { status: "fest", label: "Fest" },
 ];
@@ -40,36 +40,41 @@ export default function SubjectReportPage({
   const { id } = use(params);
   const {
     subjects,
-    students,
+    loadingAuth,
+    loadingData,
     addStudentToSubject,
-    updateSessionStatus,
+    updateAttendanceStatus,
     showToast,
   } = useLedger();
-  const subject = subjects.find((s) => s.id === id) ?? subjects[0];
+  const subject = subjects.find((s) => s.id === id);
 
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<"all" | "below75">("all");
   const [adjustStudentId, setAdjustStudentId] = useState<string | null>(null);
+  const [updatingKey, setUpdatingKey] = useState<string | null>(null);
   const [shareOpen, setShareOpen] = useState(false);
 
-  // Add Student modal state
   const [addOpen, setAddOpen] = useState(false);
   const [stuName, setStuName] = useState("");
   const [stuRoll, setStuRoll] = useState("");
   const [stuEmail, setStuEmail] = useState("");
+  const [addingStu, setAddingStu] = useState(false);
   const [addFeedback, setAddFeedback] = useState<{
     kind: "error" | "info";
     text: string;
   } | null>(null);
 
-  const roster = useMemo(
-    () => getEnrolledStudents(subject, students),
-    [subject, students]
+  const roster = subject?.enrolledStudents ?? [];
+  const summary = useMemo(
+    () =>
+      subject
+        ? computeSubjectSummary(subject)
+        : { avgPercentage: 100, below75Count: 0, totalSessions: 0 },
+    [subject]
   );
 
-  const summary = useMemo(() => computeSubjectSummary(subject), [subject]);
-
   const rows = useMemo(() => {
+    if (!subject) return [];
     const q = query.trim().toLowerCase();
     return roster
       .map((student) => {
@@ -84,13 +89,14 @@ export default function SubjectReportPage({
         if (!q) return true;
         return (
           student.name.toLowerCase().includes(q) ||
-          student.rollNo.toLowerCase().includes(q)
+          (student.roll_no ?? "").toLowerCase().includes(q) ||
+          student.email.toLowerCase().includes(q)
         );
       });
   }, [roster, subject, subjects, query, filter]);
 
   const activeAdjust = useMemo(() => {
-    if (!adjustStudentId) return null;
+    if (!subject || !adjustStudentId) return null;
     const student = roster.find((s) => s.id === adjustStudentId);
     if (!student) return null;
     return {
@@ -100,34 +106,66 @@ export default function SubjectReportPage({
     };
   }, [adjustStudentId, roster, subject, subjects]);
 
-  const handleAddStudentSubmit = (e: React.FormEvent) => {
+  const handleAddStudentSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const res = addStudentToSubject(subject.id, {
-      name: stuName,
-      rollNo: stuRoll,
-      email: stuEmail,
-    });
-    if (!res.ok) {
-      setAddFeedback({
-        kind: res.info ? "info" : "error",
-        text: res.info ?? res.error ?? "Unable to add student.",
-      });
-      return;
-    }
-    setStuName("");
-    setStuRoll("");
-    setStuEmail("");
+    if (!subject) return;
+    setAddingStu(true);
     setAddFeedback(null);
-    setAddOpen(false);
+    try {
+      const res = await addStudentToSubject(subject.id, {
+        name: stuName,
+        rollNo: stuRoll,
+        email: stuEmail,
+      });
+      if (!res.ok) {
+        setAddFeedback({
+          kind: res.info ? "info" : "error",
+          text: res.info ?? res.error ?? "Unable to add student.",
+        });
+        return;
+      }
+      setStuName("");
+      setStuRoll("");
+      setStuEmail("");
+      setAddOpen(false);
+    } finally {
+      setAddingStu(false);
+    }
+  };
+
+  const handleStatusChange = async (
+    sessionId: string,
+    studentId: string,
+    status: AttendanceStatus
+  ) => {
+    setUpdatingKey(`${sessionId}:${studentId}`);
+    try {
+      const res = await updateAttendanceStatus({
+        sessionId,
+        studentId,
+        status,
+        overrideNote:
+          status === "absent"
+            ? null
+            : `Updated to ${status.replace("_", " ")} from Report`,
+      });
+      if (!res.ok) {
+        showToast(res.error ?? "Could not update status.");
+      }
+    } finally {
+      setUpdatingKey(null);
+    }
   };
 
   const handleDownloadExcel = () => {
+    if (!subject) return;
     const sheetData = roster.map((student) => {
       const subj = computeStudentSubjectStats(subject, student.id);
       const overall = computeStudentOverallStats(subjects, student.id);
       return {
-        "Roll No": student.rollNo,
+        "Roll No": student.roll_no ?? "—",
         "Student Name": student.name,
+        Email: student.email,
         Attended: subj.attended,
         "Total Sessions": subj.total,
         "Subject %": subj.total > 0 ? Number(subj.percentage.toFixed(1)) : "—",
@@ -152,6 +190,7 @@ export default function SubjectReportPage({
   };
 
   const whatsappMessage = useMemo(() => {
+    if (!subject) return "";
     const shortage = roster
       .map((s) => ({
         s,
@@ -160,9 +199,10 @@ export default function SubjectReportPage({
       .filter((x) => x.st.total > 0 && x.st.percentage < 75);
 
     const lines = [
-      `*Attendance Digest — ${subject.code} ${subject.title}*`,
+      `*Attendance Digest — ${subject.code} ${subject.name}*`,
+      `Join Code: ${subject.join_code}`,
       `Sessions held: ${summary.totalSessions}`,
-      `Class average: ${formatPct(summary.avgPercentage)}`,
+      `Class average: ${summary.totalSessions > 0 ? formatPct(summary.avgPercentage) : "—"}`,
       `Students below 75%: ${shortage.length}`,
       "",
       ...(shortage.length > 0
@@ -170,7 +210,7 @@ export default function SubjectReportPage({
             "Attention required:",
             ...shortage.map(
               (x) =>
-                `• ${x.s.rollNo} ${x.s.name} — ${formatPct(x.st.percentage)} (${x.st.attended}/${x.st.total})`
+                `• ${x.s.roll_no ?? "—"} ${x.s.name} — ${formatPct(x.st.percentage)} (${x.st.attended}/${x.st.total})`
             ),
           ]
         : ["All enrolled students are currently above 75%."]),
@@ -178,29 +218,47 @@ export default function SubjectReportPage({
     return lines.join("\n");
   }, [roster, subject, summary]);
 
+  if (loadingAuth || loadingData) {
+    return (
+      <div className="min-h-screen bg-canvas">
+        <PortalHeader role="teacher" backHref="/teacher" backLabel="All Subjects" />
+        <div className="flex items-center justify-center gap-2 py-24 text-sm text-stone">
+          <Loader2 className="h-4 w-4 animate-spin text-navy" />
+          Loading report…
+        </div>
+      </div>
+    );
+  }
+
+  if (!subject) {
+    return (
+      <div className="min-h-screen bg-canvas">
+        <PortalHeader role="teacher" backHref="/teacher" backLabel="All Subjects" />
+        <div className="mx-auto max-w-xl px-4 py-20 text-center">
+          <h1 className="font-display text-3xl font-medium text-ink">
+            Subject not found
+          </h1>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="min-h-screen bg-canvas">
-      <PortalHeader
-        role="teacher"
-        backHref="/teacher"
-        backLabel="All Subjects"
-      />
+      <PortalHeader role="teacher" backHref="/teacher" backLabel="All Subjects" />
 
       <main className="mx-auto max-w-6xl px-4 py-8 sm:px-6 sm:py-10">
         {/* Header & export actions */}
         <section className="flex flex-col gap-5 border-b border-border-warm pb-7 sm:flex-row sm:items-end sm:justify-between">
           <div>
             <p className="font-mono text-xs font-semibold tracking-[0.1em] text-navy">
-              {subject.code} · {subject.type.toUpperCase()} REPORT
+              {subject.code} · {subject.class_type.toUpperCase()} REPORT
             </p>
             <h1 className="mt-1.5 font-display text-3xl font-medium tracking-tight text-ink sm:text-[40px]">
-              {subject.title}
+              {subject.name}
             </h1>
-            <p className="mt-1 text-sm text-stone">
-              {subject.semester} · {subject.schedule}
-            </p>
             <div className="mt-3">
-              <JoinCodeBadge code={subject.joinCode} />
+              <JoinCodeBadge code={subject.join_code} />
             </div>
           </div>
 
@@ -250,7 +308,7 @@ export default function SubjectReportPage({
               Avg Attendance %
             </p>
             <p className="mt-2 font-mono text-3xl font-medium tabular-nums text-ink">
-              {formatPct(summary.avgPercentage)}
+              {summary.totalSessions > 0 ? formatPct(summary.avgPercentage) : "—"}
             </p>
           </div>
           <div className="editorial-card rounded-2xl p-5">
@@ -336,10 +394,14 @@ export default function SubjectReportPage({
                     }`}
                   >
                     <td className="px-5 py-4 font-mono text-xs font-semibold text-navy">
-                      {student.rollNo}
+                      {student.roll_no ?? "—"}
                     </td>
                     <td className="px-4 py-4">
                       <p className="text-sm font-medium text-ink">{student.name}</p>
+                      <p className="text-xs text-stone">
+                        {student.email}
+                        {!student.auth_id ? " · pending signup" : ""}
+                      </p>
                       {(subj.medical > 0 || subj.fest > 0) && (
                         <div className="mt-1 flex gap-1.5">
                           {subj.medical > 0 ? (
@@ -393,7 +455,9 @@ export default function SubjectReportPage({
               {rows.length === 0 ? (
                 <tr>
                   <td colSpan={7} className="px-6 py-12 text-center text-sm text-stone">
-                    No students match the current filter.
+                    {roster.length === 0
+                      ? `No students enrolled yet. Add a student manually or share join code ${subject.join_code}.`
+                      : "No students match the current filter."}
                   </td>
                 </tr>
               ) : null}
@@ -417,7 +481,7 @@ export default function SubjectReportPage({
                 <div className="flex items-start justify-between gap-2">
                   <div>
                     <span className="font-mono text-xs font-semibold text-navy">
-                      {student.rollNo}
+                      {student.roll_no ?? "—"}
                     </span>
                     <h3 className="mt-0.5 text-base font-medium text-ink">
                       {student.name}
@@ -487,7 +551,7 @@ export default function SubjectReportPage({
             <div className="flex items-start justify-between border-b border-border-warm px-6 py-5">
               <div>
                 <p className="font-mono text-xs font-semibold text-navy">
-                  {activeAdjust.student.rollNo} · {subject.code}
+                  {activeAdjust.student.roll_no ?? "—"} · {subject.code}
                 </p>
                 <h2
                   id="adjust-drawer-title"
@@ -506,7 +570,6 @@ export default function SubjectReportPage({
               </button>
             </div>
 
-            {/* Live updating percentages */}
             <div className="grid grid-cols-2 gap-3 border-b border-border-warm bg-canvas px-6 py-4">
               <div className="rounded-xl border border-border-warm bg-surface p-3.5">
                 <p className="text-[10px] font-semibold uppercase tracking-[0.12em] text-stone">
@@ -514,12 +577,15 @@ export default function SubjectReportPage({
                 </p>
                 <p
                   className={`mt-1 font-mono text-2xl font-semibold tabular-nums ${
+                    activeAdjust.subj.total > 0 &&
                     activeAdjust.subj.percentage < 75
                       ? "text-[#882531]"
                       : "text-[#1E5238]"
                   }`}
                 >
-                  {formatPct(activeAdjust.subj.percentage)}
+                  {activeAdjust.subj.total > 0
+                    ? formatPct(activeAdjust.subj.percentage)
+                    : "—"}
                 </p>
                 <p className="font-mono text-[11px] text-stone">
                   {activeAdjust.subj.attended} / {activeAdjust.subj.total} classes
@@ -531,26 +597,29 @@ export default function SubjectReportPage({
                 </p>
                 <p
                   className={`mt-1 font-mono text-2xl font-semibold tabular-nums ${
+                    activeAdjust.overall.total > 0 &&
                     activeAdjust.overall.percentage < 75
                       ? "text-[#882531]"
                       : "text-[#1E5238]"
                   }`}
                 >
-                  {formatPct(activeAdjust.overall.percentage)}
+                  {activeAdjust.overall.total > 0
+                    ? formatPct(activeAdjust.overall.percentage)
+                    : "—"}
                 </p>
                 <p className="font-mono text-[11px] text-stone">
-                  {activeAdjust.overall.attended} / {activeAdjust.overall.total} total
+                  {activeAdjust.overall.attended} / {activeAdjust.overall.total}{" "}
+                  total
                 </p>
               </div>
             </div>
 
-            {/* Adjustable session dates */}
             <div className="flex-1 overflow-y-auto px-6 py-5">
               <p className="text-xs font-semibold uppercase tracking-[0.12em] text-stone">
                 Absent & Overridden Dates
               </p>
 
-              {activeAdjust.subj.absentSessions.length === 0 ? (
+              {activeAdjust.subj.adjustableSessions.length === 0 ? (
                 <p className="mt-4 rounded-xl border border-border-warm bg-canvas p-4 text-sm text-stone">
                   {activeAdjust.subj.total === 0
                     ? "No sessions have been recorded since this student enrolled."
@@ -558,53 +627,57 @@ export default function SubjectReportPage({
                 </p>
               ) : (
                 <div className="mt-3 space-y-3">
-                  {activeAdjust.subj.absentSessions.map((sess) => (
-                    <div
-                      key={sess.sessionId}
-                      className="rounded-2xl border border-border-warm bg-canvas p-4"
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <div>
-                          <p className="font-mono text-xs font-semibold text-ink">
-                            {sess.label}
-                          </p>
-                          <p className="font-mono text-[10px] text-stone">
-                            {sess.date}
-                          </p>
+                  {activeAdjust.subj.adjustableSessions.map((sess) => {
+                    const rowBusy =
+                      updatingKey === `${sess.sessionId}:${activeAdjust.student.id}`;
+                    return (
+                      <div
+                        key={sess.sessionId}
+                        className="rounded-2xl border border-border-warm bg-canvas p-4"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div>
+                            <p className="font-mono text-xs font-semibold text-ink">
+                              {sess.label}
+                            </p>
+                            <p className="font-mono text-[10px] text-stone">
+                              {sess.date}
+                            </p>
+                          </div>
+                          <StatusPill status={sess.status} compact />
                         </div>
-                        <StatusPill status={sess.status} compact />
-                      </div>
 
-                      <div className="mt-3 grid grid-cols-4 gap-1.5">
-                        {ADJUST_OPTIONS.map((opt) => {
-                          const active = sess.status === opt.status;
-                          return (
-                            <button
-                              key={opt.status}
-                              type="button"
-                              onClick={() =>
-                                updateSessionStatus(
-                                  subject.id,
-                                  sess.sessionId,
-                                  activeAdjust.student.id,
-                                  opt.status
-                                )
-                              }
-                              className={`min-h-[38px] rounded-xl border text-[11px] font-semibold transition ${
-                                active
-                                  ? opt.status === "absent"
-                                    ? "border-[#882531] bg-[#882531] text-[#FAF8F5]"
-                                    : "border-navy bg-navy text-[#FAF8F5]"
-                                  : "border-border-warm bg-surface text-stone hover:border-[#C7BFAE] hover:text-ink"
-                              }`}
-                            >
-                              {opt.label}
-                            </button>
-                          );
-                        })}
+                        <div className="mt-3 grid grid-cols-4 gap-1.5">
+                          {ADJUST_OPTIONS.map((opt) => {
+                            const active = sess.status === opt.status;
+                            return (
+                              <button
+                                key={opt.status}
+                                type="button"
+                                disabled={rowBusy}
+                                onClick={() =>
+                                  handleStatusChange(
+                                    sess.sessionId,
+                                    activeAdjust.student.id,
+                                    opt.status
+                                  )
+                                }
+                                className={`min-h-[38px] rounded-xl border text-[11px] font-semibold transition disabled:opacity-60 ${
+                                  active
+                                    ? opt.status === "absent"
+                                      ? "border-[#882531] bg-[#882531] text-[#FAF8F5]"
+                                      : "border-navy bg-navy text-[#FAF8F5]"
+                                    : "border-border-warm bg-surface text-stone hover:border-[#C7BFAE] hover:text-ink"
+                                }`}
+                              >
+                                {opt.label}
+                              </button>
+                            );
+                          })}
+                        </div>
                       </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </div>
@@ -653,10 +726,12 @@ export default function SubjectReportPage({
             >
               Add a student
             </h2>
-            <p className="mt-1 text-xs text-stone">
-              Manually enroll a student into {subject.title}, or share join code{" "}
+            <p className="mt-1 text-xs leading-relaxed text-stone">
+              Pre-register a student before they sign up — when they register
+              with the same email, their account links automatically. Or share
+              join code{" "}
               <span className="font-mono font-semibold text-navy">
-                {subject.joinCode}
+                {subject.join_code}
               </span>
               .
             </p>
@@ -747,9 +822,14 @@ export default function SubjectReportPage({
                 </button>
                 <button
                   type="submit"
-                  className="min-h-[44px] rounded-full bg-navy px-5 text-sm font-semibold text-[#FAF8F5] transition hover:brightness-110"
+                  disabled={addingStu}
+                  className="inline-flex min-h-[44px] items-center gap-2 rounded-full bg-navy px-5 text-sm font-semibold text-[#FAF8F5] transition hover:brightness-110 disabled:opacity-60"
                 >
-                  Enroll Student
+                  {addingStu ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    "Enroll Student"
+                  )}
                 </button>
               </div>
             </form>
@@ -761,7 +841,7 @@ export default function SubjectReportPage({
         open={shareOpen}
         onClose={() => setShareOpen(false)}
         subjectCode={subject.code}
-        subjectTitle={subject.title}
+        subjectTitle={subject.name}
         message={whatsappMessage}
       />
     </div>
