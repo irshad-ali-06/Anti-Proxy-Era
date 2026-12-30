@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Camera,
   CheckCircle2,
@@ -11,16 +11,29 @@ import {
   Sparkles,
   Trash2,
   TriangleAlert,
+  Upload,
   X,
 } from "lucide-react";
 import { PortalHeader } from "@/components/PortalHeader";
 import { EligibilityPill } from "@/components/StatusPill";
 import { useLedger } from "@/context/LedgerContext";
+import { recordWavClip } from "@/lib/audio-wav";
+import {
+  checkMlHealth,
+  enrollFacePhotos,
+  enrollVoiceSample,
+  USE_MOCK_ML,
+} from "@/lib/ml-client";
 import {
   computeStudentOverallStats,
   computeStudentSubjectStats,
   formatPct,
 } from "@/lib/types";
+
+interface EnrollmentPhotoItem {
+  url: string;
+  file?: File;
+}
 
 function samplePortraitDataUrl(angle: string, hue: string): string {
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 240">
@@ -43,8 +56,14 @@ export default function StudentPortalPage() {
     joinClassByCode,
   } = useLedger();
 
-  const [photos, setPhotos] = useState<string[]>([]);
+  const [photos, setPhotos] = useState<EnrollmentPhotoItem[]>([]);
   const [voiceEnabled, setVoiceEnabled] = useState<boolean>(true);
+  const [voiceBlob, setVoiceBlob] = useState<Blob | File | null>(null);
+  const [recordingVoice, setRecordingVoice] = useState(false);
+  const [enrollError, setEnrollError] = useState<string | null>(null);
+  const [enrollWarnings, setEnrollWarnings] = useState<string[]>([]);
+  const [enrollQuality, setEnrollQuality] = useState<number | null>(null);
+  const [mlOnline, setMlOnline] = useState<boolean | null>(null);
   const [savingFace, setSavingFace] = useState(false);
   const [justSaved, setJustSaved] = useState(false);
 
@@ -57,6 +76,23 @@ export default function StudentPortalPage() {
   } | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const voiceFileInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    let active = true;
+    void checkMlHealth().then((status) => {
+      if (active) setMlOnline(status.online);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const hasRealFaceEmbedding = Boolean(
+    profile?.face_embedding &&
+      Array.isArray(profile.face_embedding.vector) &&
+      profile.face_embedding.vector.length > 0
+  );
 
   const overall = useMemo(
     () =>
@@ -93,10 +129,13 @@ export default function StudentPortalPage() {
         const reader = new FileReader();
         reader.onload = () => {
           if (typeof reader.result === "string") {
+            const url = reader.result;
             setPhotos((prev) =>
-              prev.length < 3 ? [...prev, reader.result as string] : prev
+              prev.length < 3 ? [...prev, { url, file }] : prev
             );
             setJustSaved(false);
+            setEnrollError(null);
+            setEnrollWarnings([]);
           }
         };
         reader.readAsDataURL(file);
@@ -105,21 +144,78 @@ export default function StudentPortalPage() {
 
   const handleLoadSampleEnrollment = () => {
     setPhotos([
-      samplePortraitDataUrl("FRONT · NEUTRAL", "#4B252B"),
-      samplePortraitDataUrl("LEFT · 15° TURN", "#3B282E"),
-      samplePortraitDataUrl("RIGHT · 15° TURN", "#572B33"),
+      { url: samplePortraitDataUrl("FRONT · NEUTRAL", "#4B252B") },
+      { url: samplePortraitDataUrl("LEFT · 15° TURN", "#3B282E") },
+      { url: samplePortraitDataUrl("RIGHT · 15° TURN", "#572B33") },
     ]);
     setJustSaved(false);
+    setEnrollError(null);
+    setEnrollWarnings([]);
+  };
+
+  const handleRecordVoiceSample = async () => {
+    setEnrollError(null);
+    setRecordingVoice(true);
+    try {
+      const wav = await recordWavClip(3000);
+      setVoiceBlob(wav);
+      setJustSaved(false);
+    } catch (err) {
+      setEnrollError(
+        err instanceof Error
+          ? err.message
+          : "Could not access microphone. You can upload a WAV clip instead."
+      );
+    } finally {
+      setRecordingVoice(false);
+    }
   };
 
   const handleSaveEnrollment = async () => {
     setSavingFace(true);
+    setEnrollError(null);
+    setEnrollWarnings([]);
     try {
+      let faceEmbedding: Record<string, unknown> | null = null;
+      let voiceEmbedding: Record<string, unknown> | null = null;
+
+      if (!USE_MOCK_ML) {
+        const realFiles = photos
+          .map((p) => p.file)
+          .filter((f): f is File => Boolean(f));
+        if (realFiles.length === 0) {
+          setEnrollError(
+            "Sample placeholder cards cannot be used for real face recognition. Please upload or capture 1–3 clear portrait photos."
+          );
+          return;
+        }
+
+        const faceRes = await enrollFacePhotos(realFiles, profile?.id);
+        faceEmbedding = faceRes.embedding;
+        setEnrollQuality(faceRes.quality_score);
+        setEnrollWarnings(faceRes.warnings ?? []);
+
+        if (voiceEnabled && voiceBlob) {
+          const voiceRes = await enrollVoiceSample(voiceBlob, profile?.id);
+          voiceEmbedding = voiceRes.embedding;
+        }
+      }
+
       const res = await saveFaceEnrollment({
         photoCount: photos.length,
         voiceBackup: voiceEnabled,
+        faceEmbedding,
+        voiceEmbedding,
       });
-      if (res.ok) setJustSaved(true);
+      if (!res.ok) {
+        setEnrollError(res.error ?? "Could not save enrollment.");
+        return;
+      }
+      setJustSaved(true);
+    } catch (err) {
+      setEnrollError(
+        err instanceof Error ? err.message : "Face enrollment failed."
+      );
     } finally {
       setSavingFace(false);
     }
@@ -160,7 +256,7 @@ export default function StudentPortalPage() {
             {/* Student header */}
             <section>
               <p className="font-mono text-xs font-semibold uppercase tracking-[0.16em] text-burgundy">
-                {profile?.roll_no ?? "STUDENT"} · Student Ledger (Read-Only)
+                {profile?.roll_no ? `${profile.roll_no} · ` : ""}Student Ledger (Read-Only)
               </p>
               <h1 className="mt-1.5 font-display text-3xl font-medium tracking-tight text-ink sm:text-[42px] sm:leading-[1.08]">
                 {profile?.name ?? "Student"}
@@ -175,9 +271,27 @@ export default function StudentPortalPage() {
             <section className="editorial-card rounded-3xl p-6 sm:p-7">
               <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
                 <div>
-                  <div className="inline-flex items-center gap-1.5 rounded-full border border-[#E3C6CA] bg-[#FBF0F1] px-2.5 py-0.5 text-[11px] font-semibold uppercase tracking-[0.1em] text-burgundy">
-                    <Camera className="h-3 w-3" />
-                    Face Enrollment
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="inline-flex items-center gap-1.5 rounded-full border border-[#E3C6CA] bg-[#FBF0F1] px-2.5 py-0.5 text-[11px] font-semibold uppercase tracking-[0.1em] text-burgundy">
+                      <Camera className="h-3 w-3" />
+                      Face Enrollment
+                    </div>
+                    {!USE_MOCK_ML && mlOnline !== null ? (
+                      <span
+                        className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-mono text-[10px] font-semibold ${
+                          mlOnline
+                            ? "border-[#C9DFD2] bg-[#EBF3EE] text-[#1E5238]"
+                            : "border-[#E8C5CA] bg-[#FBF0F1] text-[#882531]"
+                        }`}
+                      >
+                        <span
+                          className={`h-1.5 w-1.5 rounded-full ${
+                            mlOnline ? "bg-[#1E5238]" : "bg-[#882531]"
+                          }`}
+                        />
+                        {mlOnline ? "AI Live" : "ML Offline"}
+                      </span>
+                    ) : null}
                   </div>
                   <h2 className="mt-2 font-display text-2xl font-medium text-ink">
                     Classroom recognition profile
@@ -186,9 +300,13 @@ export default function StudentPortalPage() {
                     Upload 1–3 well-lit portrait photos for accurate AI
                     attendance matching.
                     {profile?.face_enrolled_at
-                      ? ` Last saved ${new Date(
-                          profile.face_enrolled_at
-                        ).toLocaleDateString()}.`
+                      ? hasRealFaceEmbedding
+                        ? ` 128-d faceprint active · saved ${new Date(
+                            profile.face_enrolled_at
+                          ).toLocaleDateString()}.`
+                        : ` Last saved ${new Date(
+                            profile.face_enrolled_at
+                          ).toLocaleDateString()} (upload real photos to activate live matching).`
                       : ""}
                   </p>
                 </div>
@@ -225,7 +343,7 @@ export default function StudentPortalPage() {
                       className="group relative aspect-square overflow-hidden rounded-2xl border border-border-warm bg-canvas"
                     >
                       <img
-                        src={photo}
+                        src={photo.url}
                         alt={`Enrollment photo ${slot + 1}`}
                         className="h-full w-full object-cover"
                       />
@@ -259,38 +377,108 @@ export default function StudentPortalPage() {
                 })}
               </div>
 
-              <div className="mt-6 flex flex-col gap-4 border-t border-border-warm pt-5 sm:flex-row sm:items-center sm:justify-between">
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={voiceEnabled}
-                  onClick={() => {
-                    setVoiceEnabled((v) => !v);
+              {enrollError ? (
+                <div className="mt-4 flex items-start gap-2 rounded-xl border border-[#E8C5CA] bg-[#FBF0F1] px-3.5 py-2.5 text-xs font-medium text-[#882531]">
+                  <TriangleAlert className="mt-0.5 h-4 w-4 shrink-0" />
+                  <span>{enrollError}</span>
+                </div>
+              ) : null}
+
+              {enrollWarnings.length > 0 ? (
+                <div className="mt-3 rounded-xl border border-[#EFD9AF] bg-[#FDF5E7] px-3.5 py-2.5 text-xs text-[#8A5A12]">
+                  {enrollWarnings.join(" ")}
+                </div>
+              ) : null}
+
+              <input
+                ref={voiceFileInputRef}
+                type="file"
+                accept="audio/wav,audio/x-wav,audio/flac,audio/ogg,.wav,.flac,.ogg"
+                className="hidden"
+                onChange={(e) => {
+                  const f = e.target.files?.[0];
+                  if (f) {
+                    setVoiceBlob(f);
                     setJustSaved(false);
-                  }}
-                  className="flex items-center gap-3 text-left"
-                >
-                  <span
-                    className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition ${
-                      voiceEnabled ? "bg-burgundy" : "bg-[#D9D3C7]"
-                    }`}
+                    setEnrollError(null);
+                  }
+                  e.target.value = "";
+                }}
+              />
+
+              <div className="mt-6 flex flex-col gap-4 border-t border-border-warm pt-5 sm:flex-row sm:items-center sm:justify-between">
+                <div className="space-y-2.5">
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={voiceEnabled}
+                    onClick={() => {
+                      setVoiceEnabled((v) => !v);
+                      setJustSaved(false);
+                    }}
+                    className="flex items-center gap-3 text-left"
                   >
                     <span
-                      className={`inline-block h-4 w-4 transform rounded-full bg-white shadow-sm transition ${
-                        voiceEnabled ? "translate-x-6" : "translate-x-1"
+                      className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition ${
+                        voiceEnabled ? "bg-burgundy" : "bg-[#D9D3C7]"
                       }`}
-                    />
-                  </span>
-                  <span className="flex items-center gap-2 text-sm text-ink">
-                    <Mic className="h-4 w-4 text-stone" />
-                    <span>
-                      Optional voice sample backup
-                      <span className="block text-xs text-stone">
-                        Used only if classroom lighting obscures your face
+                    >
+                      <span
+                        className={`inline-block h-4 w-4 transform rounded-full bg-white shadow-sm transition ${
+                          voiceEnabled ? "translate-x-6" : "translate-x-1"
+                        }`}
+                      />
+                    </span>
+                    <span className="flex items-center gap-2 text-sm text-ink">
+                      <Mic className="h-4 w-4 text-stone" />
+                      <span>
+                        Optional voice sample backup
+                        <span className="block text-xs text-stone">
+                          Used only if classroom lighting obscures your face
+                        </span>
                       </span>
                     </span>
-                  </span>
-                </button>
+                  </button>
+
+                  {voiceEnabled && !USE_MOCK_ML ? (
+                    <div className="flex flex-wrap items-center gap-2 pl-14">
+                      <button
+                        type="button"
+                        disabled={recordingVoice}
+                        onClick={handleRecordVoiceSample}
+                        className="inline-flex min-h-[34px] items-center gap-1.5 rounded-full border border-border-warm bg-canvas px-3 text-[11px] font-semibold text-burgundy transition hover:bg-[#F7EFF0] disabled:opacity-50"
+                      >
+                        {recordingVoice ? (
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                        ) : (
+                          <Mic className="h-3 w-3" />
+                        )}
+                        {recordingVoice
+                          ? "Recording 3s…"
+                          : voiceBlob
+                          ? "Re-record 3s Voice"
+                          : "Record 3s Voice"}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => voiceFileInputRef.current?.click()}
+                        className="inline-flex min-h-[34px] items-center gap-1.5 rounded-full border border-border-warm bg-canvas px-3 text-[11px] font-semibold text-stone transition hover:text-ink"
+                      >
+                        <Upload className="h-3 w-3" />
+                        Upload WAV
+                      </button>
+                      {voiceBlob ? (
+                        <span className="font-mono text-[10px] text-[#1E5238]">
+                          Voice clip staged
+                        </span>
+                      ) : profile?.voice_enrolled_at ? (
+                        <span className="font-mono text-[10px] text-stone">
+                          Voice backup saved
+                        </span>
+                      ) : null}
+                    </div>
+                  ) : null}
+                </div>
 
                 <button
                   type="button"
@@ -300,11 +488,15 @@ export default function StudentPortalPage() {
                 >
                   {savingFace ? (
                     <Loader2 className="h-4 w-4 animate-spin" />
-                  ) : justSaved || profile?.face_enrolled_at ? (
+                  ) : justSaved ? (
                     <>
                       <CheckCircle2 className="h-4 w-4" />
-                      Enrollment Saved
+                      {enrollQuality
+                        ? `Saved (Quality ${Math.round(enrollQuality)}%)`
+                        : "Enrollment Saved"}
                     </>
+                  ) : hasRealFaceEmbedding ? (
+                    "Update Enrollment"
                   ) : (
                     "Save Enrollment"
                   )}

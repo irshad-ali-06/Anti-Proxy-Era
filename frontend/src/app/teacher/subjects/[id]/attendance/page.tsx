@@ -1,6 +1,6 @@
 "use client";
 
-import { use, useMemo, useRef, useState } from "react";
+import { use, useEffect, useMemo, useRef, useState } from "react";
 import {
   Calendar,
   Camera,
@@ -18,7 +18,12 @@ import { PortalHeader } from "@/components/PortalHeader";
 import { StatusPill } from "@/components/StatusPill";
 import { VoiceDeskModal } from "@/components/VoiceDeskModal";
 import { useLedger } from "@/context/LedgerContext";
-import { runAttendanceRecognition, USE_MOCK_ML } from "@/lib/ml-client";
+import {
+  checkMlHealth,
+  runAttendanceRecognitionDetailed,
+  USE_MOCK_ML,
+  type MlHealthStatus,
+} from "@/lib/ml-client";
 import {
   AttendanceStatus,
   computeStudentOverallStats,
@@ -58,6 +63,15 @@ export default function TakeAttendancePage({
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [scanMeta, setScanMeta] = useState<{
+    facesDetected: number;
+    framesAnalyzed: number;
+    filteredBlurryFrames: number;
+    enrolledCount: number;
+    model: string;
+    warnings: string[];
+  } | null>(null);
+  const [mlHealth, setMlHealth] = useState<MlHealthStatus | null>(null);
 
   const [statuses, setStatuses] = useState<Record<string, AttendanceStatus>>({});
   const [confidences, setConfidences] = useState<Record<string, number | null>>({});
@@ -66,6 +80,16 @@ export default function TakeAttendancePage({
 
   const photoInputRef = useRef<HTMLInputElement>(null);
   const videoInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    let active = true;
+    void checkMlHealth().then((status) => {
+      if (active) setMlHealth(status);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const roster = subject?.enrolledStudents ?? [];
   const hasMedia =
@@ -142,7 +166,7 @@ export default function TakeAttendancePage({
           ? [videoAsset.file]
           : [];
 
-      const results = await runAttendanceRecognition({
+      const detailed = await runAttendanceRecognitionDetailed({
         subjectId: subject.id,
         mode: captureMode,
         roster,
@@ -153,7 +177,7 @@ export default function TakeAttendancePage({
       const nextConf: Record<string, number | null> = {};
       const absents: string[] = [];
 
-      for (const r of results) {
+      for (const r of detailed.results) {
         if (r.detected) {
           nextStatuses[r.studentId] = "present";
           nextConf[r.studentId] = r.confidenceScore;
@@ -164,6 +188,14 @@ export default function TakeAttendancePage({
         }
       }
 
+      setScanMeta({
+        facesDetected: detailed.facesDetected,
+        framesAnalyzed: detailed.framesAnalyzed,
+        filteredBlurryFrames: detailed.filteredBlurryFrames,
+        enrolledCount: detailed.enrolledCount,
+        model: detailed.model,
+        warnings: detailed.warnings,
+      });
       setStatuses(nextStatuses);
       setConfidences(nextConf);
       setDefaultAbsentIds(absents);
@@ -184,7 +216,7 @@ export default function TakeAttendancePage({
     for (const s of roster) {
       const st = statuses[s.id] ?? "absent";
       if (st === "present") ai++;
-      else if (st === "manual_present") manual++;
+      else if (st === "manual_present" || st === "voice_present") manual++;
       else if (st === "medical") medical++;
       else if (st === "fest") fest++;
       else absent++;
@@ -215,6 +247,7 @@ export default function TakeAttendancePage({
           confidenceScore: status === "present" ? (confidences[s.id] ?? null) : null,
           overrideNote:
             status === "manual_present" ||
+            status === "voice_present" ||
             status === "medical" ||
             status === "fest"
               ? `Marked ${status.replace("_", " ")} during session review`
@@ -292,6 +325,22 @@ export default function TakeAttendancePage({
                 {subject.class_type === "lab" ? "Lab" : "Lecture"} ·{" "}
                 {roster.length} enrolled
               </span>
+              {!USE_MOCK_ML && mlHealth !== null ? (
+                <span
+                  className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-mono text-[10px] font-semibold ${
+                    mlHealth.online
+                      ? "border-[#C9DFD2] bg-[#EBF3EE] text-[#1E5238]"
+                      : "border-[#E8C5CA] bg-[#FBF0F1] text-[#882531]"
+                  }`}
+                >
+                  <span
+                    className={`h-1.5 w-1.5 rounded-full ${
+                      mlHealth.online ? "bg-[#1E5238]" : "bg-[#882531]"
+                    }`}
+                  />
+                  {mlHealth.online ? `AI Ready · ${mlHealth.model ?? "SFace"}` : "ML Offline"}
+                </span>
+              ) : null}
             </div>
             <h1 className="mt-1.5 font-display text-3xl font-medium tracking-tight text-ink sm:text-[38px]">
               {subject.name}
@@ -533,9 +582,15 @@ export default function TakeAttendancePage({
               <p className="text-sm text-stone">
                 {roster.length === 0
                   ? `Enroll students using code ${subject.join_code} before taking attendance.`
+                  : USE_MOCK_ML
+                  ? hasMedia
+                    ? `${captureMode === "photo" ? `${photos.length} frame(s)` : "Lab clip"} staged · Mock preview active.`
+                    : "Upload media — or use Load Sample — then run recognition."
+                  : mlHealth && !mlHealth.online
+                  ? "ML server is offline at port 8000. Run ./start.sh to start live recognition."
                   : hasMedia
-                  ? `${captureMode === "photo" ? `${photos.length} frame(s)` : "Lab clip"} staged · Mock ML active (${USE_MOCK_ML ? "saves real rows to Supabase" : "live API"}).`
-                  : "Upload media — or use Load Sample — then run recognition."}
+                  ? `${captureMode === "photo" ? `${photos.length} photo(s)` : "Lab clip"} staged · Live AI recognition ready.`
+                  : "Upload real classroom photo(s) or a lab video clip to run recognition."}
               </p>
               <button
                 type="button"
@@ -582,6 +637,27 @@ export default function TakeAttendancePage({
                 Re-capture Media
               </button>
             </div>
+
+            {scanMeta ? (
+              <div className="space-y-2">
+                <p className="font-mono text-xs text-stone">
+                  Analyzed {scanMeta.framesAnalyzed} frame
+                  {scanMeta.framesAnalyzed === 1 ? "" : "s"}
+                  {scanMeta.filteredBlurryFrames > 0
+                    ? ` (${scanMeta.filteredBlurryFrames} blurry skipped)`
+                    : ""}{" "}
+                  · {scanMeta.facesDetected} face
+                  {scanMeta.facesDetected === 1 ? "" : "s"} detected ·{" "}
+                  {scanMeta.enrolledCount}/{roster.length} enrolled with
+                  faceprints · {scanMeta.model}
+                </p>
+                {scanMeta.warnings.length > 0 ? (
+                  <p className="rounded-xl border border-[#EFD9AF] bg-[#FDF5E7] px-4 py-2.5 text-xs font-medium text-[#8A5A12]">
+                    {scanMeta.warnings.join(" ")}
+                  </p>
+                ) : null}
+              </div>
+            ) : null}
 
             <div className="editorial-card overflow-hidden rounded-2xl">
               <div className="hidden grid-cols-[100px_1.5fr_88px_88px_72px_130px_230px] items-center gap-3 border-b border-border-warm bg-[#F5F2EC] px-5 py-3 text-[11px] font-semibold uppercase tracking-[0.12em] text-stone lg:grid">
@@ -779,11 +855,17 @@ export default function TakeAttendancePage({
       <VoiceDeskModal
         student={voiceStudent}
         onClose={() => setVoiceStudent(null)}
-        onConfirm={(studentId) => {
-          setStudentStatus(studentId, "manual_present");
+        onConfirm={(studentId, chosenStatus = "manual_present") => {
+          setStudentStatus(studentId, chosenStatus);
           setVoiceStudent(null);
           const s = roster.find((x) => x.id === studentId);
-          if (s) showToast(`Voice verified — ${s.name} marked Manual.`);
+          if (s) {
+            showToast(
+              chosenStatus === "voice_present"
+                ? `Voice verified — ${s.name} marked Voice Verified.`
+                : `Override applied — ${s.name} marked Manual.`
+            );
+          }
         }}
       />
     </div>

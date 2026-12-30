@@ -2,6 +2,8 @@
 
 import Link from "next/link";
 import { ArrowLeft, ArrowLeftRight, BookOpen } from "lucide-react";
+import { useLedger } from "@/context/LedgerContext";
+import { clearActivePortalUser } from "@/lib/portal-user";
 import type { Role } from "@/lib/types";
 
 interface PortalHeaderProps {
@@ -12,6 +14,7 @@ interface PortalHeaderProps {
 
 export function PortalHeader({ role, backHref, backLabel }: PortalHeaderProps) {
   const isTeacher = role === "teacher";
+  const { signOut } = useLedger();
 
   return (
     <header className="sticky top-0 z-30 border-b border-border-warm bg-canvas/92 backdrop-blur-md">
@@ -63,6 +66,10 @@ export function PortalHeader({ role, backHref, backLabel }: PortalHeaderProps) {
 
           <Link
             href="/"
+            onClick={() => {
+              clearActivePortalUser();
+              void signOut();
+            }}
             className="inline-flex min-h-[40px] items-center gap-1.5 rounded-full border border-border-warm bg-surface px-3.5 text-xs font-medium text-stone transition hover:border-[#D4CBC0] hover:text-ink sm:text-sm"
           >
             <ArrowLeftRight className="h-3.5 w-3.5" />

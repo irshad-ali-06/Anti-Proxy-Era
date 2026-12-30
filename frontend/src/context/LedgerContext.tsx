@@ -8,9 +8,12 @@ import React, {
   useMemo,
   useState,
 } from "react";
-import { usePathname } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
 import { createClient } from "@/lib/supabase/client";
-import { getDefaultPortalUser } from "@/lib/portal-user";
+import {
+  clearActivePortalUser,
+  loadActivePortalProfile,
+} from "@/lib/portal-user";
 import {
   AttendanceRow,
   AttendanceStatus,
@@ -76,6 +79,8 @@ interface LedgerContextValue {
   saveFaceEnrollment: (input: {
     photoCount: number;
     voiceBackup: boolean;
+    faceEmbedding?: Record<string, unknown> | null;
+    voiceEmbedding?: Record<string, unknown> | null;
   }) => Promise<ActionResult>;
   signOut: () => Promise<void>;
   toast: ToastItem | null;
@@ -90,6 +95,7 @@ const LedgerContext = createContext<LedgerContextValue | null>(null);
 
 export function LedgerProvider({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
+  const router = useRouter();
   const supabase = useMemo(() => createClient(), []);
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [subjects, setSubjects] = useState<SubjectWithData[]>([]);
@@ -303,11 +309,16 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
       return null;
     }
 
-    const activeProfile = await getDefaultPortalUser(supabase, activeRouteRole);
+    const activeProfile = await loadActivePortalProfile(supabase, activeRouteRole);
     setProfile(activeProfile);
+    if (!activeProfile) {
+      setSubjects([]);
+      router.replace("/");
+      return null;
+    }
     await loadDataForProfile(activeProfile);
     return activeProfile;
-  }, [activeRouteRole, supabase, loadDataForProfile]);
+  }, [activeRouteRole, supabase, loadDataForProfile, router]);
 
   const refreshData = useCallback(async () => {
     await loadDataForProfile(profile);
@@ -331,8 +342,14 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
     setLoadingAuth(true);
     (async () => {
       try {
-        const resolved = await getDefaultPortalUser(supabase, activeRouteRole);
+        const resolved = await loadActivePortalProfile(supabase, activeRouteRole);
         if (!active) return;
+        if (!resolved) {
+          setProfile(null);
+          setSubjects([]);
+          router.replace("/");
+          return;
+        }
         setProfile(resolved);
         await loadDataForProfile(resolved);
       } finally {
@@ -343,7 +360,7 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
     return () => {
       active = false;
     };
-  }, [activeRouteRole, profile, supabase, loadDataForProfile]);
+  }, [activeRouteRole, profile, supabase, loadDataForProfile, router]);
 
   const addSubject = useCallback(
     async (input: {
@@ -354,9 +371,9 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
       const teacher =
         profile?.role === "teacher"
           ? profile
-          : await getDefaultPortalUser(supabase, "teacher");
+          : await loadActivePortalProfile(supabase, "teacher");
       if (!teacher) {
-        return { ok: false, error: "Could not resolve default teacher profile." };
+        return { ok: false, error: "Please enter your name from the home shelf first." };
       }
 
       const cleanCode = input.code.trim().toUpperCase();
@@ -401,9 +418,9 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
       const teacher =
         profile?.role === "teacher"
           ? profile
-          : await getDefaultPortalUser(supabase, "teacher");
+          : await loadActivePortalProfile(supabase, "teacher");
       if (!teacher) {
-        return { ok: false, error: "Could not resolve default teacher profile." };
+        return { ok: false, error: "Please enter your name from the home shelf first." };
       }
 
       const name = input.name.trim();
@@ -475,9 +492,9 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
       const student =
         profile?.role === "student"
           ? profile
-          : await getDefaultPortalUser(supabase, "student");
+          : await loadActivePortalProfile(supabase, "student");
       if (!student) {
-        return { ok: false, error: "Could not resolve default student profile." };
+        return { ok: false, error: "Please enter your name from the home shelf first." };
       }
 
       const normalized = rawCode.trim().toUpperCase();
@@ -542,9 +559,9 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
       const teacher =
         profile?.role === "teacher"
           ? profile
-          : await getDefaultPortalUser(supabase, "teacher");
+          : await loadActivePortalProfile(supabase, "teacher");
       if (!teacher) {
-        return { ok: false, error: "Could not resolve default teacher profile." };
+        return { ok: false, error: "Please enter your name from the home shelf first." };
       }
 
       const { data: session, error: sessErr } = await supabase
@@ -599,9 +616,9 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
       const teacher =
         profile?.role === "teacher"
           ? profile
-          : await getDefaultPortalUser(supabase, "teacher");
+          : await loadActivePortalProfile(supabase, "teacher");
       if (!teacher) {
-        return { ok: false, error: "Could not resolve default teacher profile." };
+        return { ok: false, error: "Please enter your name from the home shelf first." };
       }
 
       const { error } = await supabase.from("attendance").upsert(
@@ -628,27 +645,37 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
     async (input: {
       photoCount: number;
       voiceBackup: boolean;
+      faceEmbedding?: Record<string, unknown> | null;
+      voiceEmbedding?: Record<string, unknown> | null;
     }): Promise<ActionResult> => {
       const student =
         profile?.role === "student"
           ? profile
-          : await getDefaultPortalUser(supabase, "student");
+          : await loadActivePortalProfile(supabase, "student");
       if (!student) {
-        return { ok: false, error: "Could not resolve default student profile." };
+        return { ok: false, error: "Please enter your name from the home shelf first." };
       }
 
       const nowIso = new Date().toISOString();
-      const { data, error } = await supabase
-        .from("users")
-        .update({
-          face_enrolled_at: nowIso,
-          face_embedding: {
+      const updatePayload: Record<string, unknown> = {
+        face_enrolled_at: nowIso,
+        face_embedding:
+          input.faceEmbedding ?? {
             mock: true,
             photoCount: input.photoCount,
             voiceBackup: input.voiceBackup,
             enrolledAt: nowIso,
           },
-        })
+      };
+
+      if (input.voiceEmbedding) {
+        updatePayload.voice_embedding = input.voiceEmbedding;
+        updatePayload.voice_enrolled_at = nowIso;
+      }
+
+      const { data, error } = await supabase
+        .from("users")
+        .update(updatePayload)
         .eq("id", student.id)
         .select("*")
         .single();
@@ -658,14 +685,19 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
       }
 
       setProfile(data as UserProfile);
-      showToast("Face enrollment saved to your profile.");
+      showToast(
+        input.voiceEmbedding
+          ? "Face & voice enrollment saved to your profile."
+          : "Face enrollment saved to your profile."
+      );
       return { ok: true };
     },
     [profile, supabase, showToast]
   );
 
-  // No-op in login-free mode; TODO: restore supabase.auth.signOut() when re-enabling login
+  // Clears active visitor profile cookie & localStorage; TODO: restore supabase.auth.signOut() when re-enabling login
   const signOut = useCallback(async () => {
+    clearActivePortalUser();
     setProfile(null);
     setSubjects([]);
   }, []);

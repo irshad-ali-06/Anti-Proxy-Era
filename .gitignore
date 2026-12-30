@@ -18,7 +18,7 @@ build/
 !.env.example
 !**/.env.example
 
-# Python / ML (upcoming backend)
+# Python / ML backend
 .venv/
 **/.venv/
 venv/
@@ -26,6 +26,10 @@ __pycache__/
 **/__pycache__/
 *.py[cod]
 *.egg-info/
+ml-service/models/*.onnx
+ml-service/models/*.tmp
+**/*.onnx
+**/*.pt
 
 # macOS & OS artifacts
 .DS_Store
